@@ -1717,9 +1717,14 @@ async def lifespan(app: FastAPI):
     _weaviate = None
     _collection = None
     try:
+        # _weaviate = weaviate.connect_to_weaviate_cloud(
+        #     cluster_url=WEAVIATE_URL,
+        #     auth_credentials=weaviate.auth.AuthApiKey(WEAVIATE_KEY),
+        # )
         _weaviate = weaviate.connect_to_weaviate_cloud(
             cluster_url=WEAVIATE_URL,
             auth_credentials=weaviate.auth.AuthApiKey(WEAVIATE_KEY),
+            skip_init_checks=True,  # Railway blocks gRPC port used for health check
         )
         _collection = _weaviate.collections.get("JiraIssues")
         app.state.weaviate_client = _weaviate
