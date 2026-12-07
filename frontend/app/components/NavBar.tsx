@@ -2,7 +2,8 @@
 import { useEffect, useState } from "react"
 import { useRouter, usePathname } from "next/navigation"
 import Link from "next/link"
-import { apiFetch } from "@/lib/api"
+// import { apiFetch } from "@/lib/api"
+import { apiFetch, clearToken } from "@/lib/api"
 
 interface User { username: string; role: "admin" | "viewer" }
 
@@ -21,6 +22,7 @@ export default function NavBar() {
 
   const logout = async () => {
     await apiFetch("/auth/logout", { method: "POST" })
+    clearToken()
     setUser(null)
     router.replace("/")
   }
