@@ -1978,8 +1978,8 @@ async def login(request: Request, response: Response, body: LoginRequest = Body(
     user = authenticate(body.username, body.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid username or password")
-    issue_session(response, user)
-    return {"username": user["username"], "role": user["role"]}
+    token = issue_session(response, user)
+    return {"username": user["username"], "role": user["role"], "token": token}
 
 
 @app.post("/auth/logout", tags=["auth"])

@@ -1,7 +1,7 @@
 "use client"
 import { useEffect, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
-import { apiFetch } from "@/lib/api"
+import { apiFetch, setToken } from "@/lib/api"
 
 // Only allow redirects to pages on this site — never to another domain
 function safeNext(): string {
@@ -34,6 +34,8 @@ export default function Login() {
         body   : JSON.stringify({ username, password }),
       })
       if (res.ok) {
+        const data = await res.json()
+        setToken(data.token)
         router.replace(safeNext())
         return
       }

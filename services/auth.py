@@ -92,6 +92,7 @@ def issue_session(response: Response, user: dict) -> None:
         algorithm="HS256",
     )
     response.set_cookie(COOKIE_NAME, token, max_age=SESSION_HOURS * 3600, **_cookie_settings())
+    return token
 
 
 def clear_session(response: Response) -> None:
@@ -102,7 +103,14 @@ def clear_session(response: Response) -> None:
 
 def get_optional_user(request: Request) -> dict | None:
     """The logged-in user, or None. Never raises."""
-    token = request.cookies.get(COOKIE_NAME)
+    # 1. Authorization: Bearer <token> (works cross-origin, no cookie needed)
+    token = None
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+    # 2. Fall back to httpOnly cookie
+    if not token:
+        token = request.cookies.get(COOKIE_NAME)
     if not token:
         return None
     try:
@@ -112,9 +120,7 @@ def get_optional_user(request: Request) -> dict | None:
     user = db.get_user(payload.get("sub", ""))
     if user is None or not user["is_active"]:
         return None
-    # Role comes from the DB, not the token — role changes apply immediately
     return {"username": user["username"], "role": user["role"]}
-
 
 def get_current_user(user: dict | None = Depends(get_optional_user)) -> dict:
     if user is None:

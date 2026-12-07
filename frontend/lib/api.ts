@@ -1,9 +1,23 @@
-// Single source of truth for the backend URL.
-// Must be "localhost" (not 127.0.0.1) to match the frontend's host —
-// otherwise the browser treats them as different sites and won't send cookies.
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
 
-/** fetch() to the backend that always sends the session cookie. */
+export function getToken(): string | null {
+  if (typeof window === "undefined") return null
+  try { return localStorage.getItem("ba_token") } catch { return null }
+}
+
+export function setToken(token: string): void {
+  try { localStorage.setItem("ba_token", token) } catch {}
+}
+
+export function clearToken(): void {
+  try { localStorage.removeItem("ba_token") } catch {}
+}
+
 export function apiFetch(path: string, init: RequestInit = {}) {
-  return fetch(`${API_URL}${path}`, { ...init, credentials: "include" })
+  const token = getToken()
+  const headers: Record<string, string> = {
+    ...(init.headers as Record<string, string> ?? {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  }
+  return fetch(`${API_URL}${path}`, { ...init, credentials: "include", headers })
 }
