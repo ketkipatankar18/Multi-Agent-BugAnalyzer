@@ -408,7 +408,7 @@ export default function ReviewQueue() {
       setLoading(false)
     }
     load()
-    const interval = setInterval(load, 30_000)
+    const interval = setInterval(load, 15_000)
     return () => clearInterval(interval)
   }, [])
 
