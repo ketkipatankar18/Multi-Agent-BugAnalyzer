@@ -408,6 +408,8 @@ export default function ReviewQueue() {
       setLoading(false)
     }
     load()
+    const interval = setInterval(load, 30_000)
+    return () => clearInterval(interval)
   }, [])
 
   // ── Approve / reject ────────────────────────────────────────────────────────
