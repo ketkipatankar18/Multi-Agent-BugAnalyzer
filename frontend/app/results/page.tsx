@@ -1953,7 +1953,8 @@ export default function Results() {
         ? (data.reply ?? "No reply received.")
         : (typeof data.detail === "string" ? data.detail : "Sorry, the follow-up failed. Please try again.")
       setMessages([...newMessages, { role: "assistant", content: reply }])
-    } catch {
+    } catch (err) {
+      console.error("[chat] failed:", err)
       setMessages([...newMessages, { role: "assistant", content: "Sorry, the follow-up failed. Please try again." }])
     } finally {
       setChatLoading(false)

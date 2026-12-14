@@ -2098,16 +2098,13 @@ async def chat(
     request: Request,
     analysis_id: str,
     body: ChatRequest = Body(...),
-    # user: dict = Depends(get_current_user),
 ):
     """Follow-up Q&A on a completed analysis."""
-    analysis = db.get_analysis(analysis_id)
+    loop = asyncio.get_running_loop()
+    analysis = await loop.run_in_executor(_executor, db.get_analysis, analysis_id)
     if not analysis:
         raise HTTPException(status_code=404, detail="Analysis not found")
 
-    from langchain_anthropic import ChatAnthropic
-
-    llm = ChatAnthropic(model="claude-sonnet-4-6", temperature=0.3, max_tokens=1024)
     context = (
         f"Bug: {analysis.get('bug_title', '')}\n"
         f"Category: {analysis.get('category', '')} | Severity: {analysis.get('severity', '')}\n"
@@ -2120,13 +2117,25 @@ async def chat(
         f"Provide a concise, accurate response."
     )
 
-    loop = asyncio.get_event_loop()
-    response = await loop.run_in_executor(
-        _executor, lambda: llm.invoke(prompt).content
-    )
+    def _ask() -> str:
+        from langchain_anthropic import ChatAnthropic
+        llm = ChatAnthropic(model="claude-sonnet-4-6", temperature=0.3,
+                            max_tokens=1024, timeout=30)
+        content = llm.invoke(prompt).content
+        if isinstance(content, list):   # content blocks -> plain text
+            content = "".join(
+                b.get("text", "") if isinstance(b, dict) else str(b) for b in content
+            )
+        return content
 
-    return {"reply": response, "analysis_id": analysis_id}
+    try:
+        reply = await loop.run_in_executor(_executor, _ask)
+    except Exception:
+        logger.exception("Chat failed for %s", analysis_id)
+        raise HTTPException(status_code=502,
+                            detail="The assistant is unavailable right now. Please try again.")
 
+    return {"reply": reply, "analysis_id": analysis_id}
 
 # ── Feedback ─────────────────────────────────────────────────────────────────
 
