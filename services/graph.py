@@ -37,6 +37,8 @@ class BugAnalyzerState(TypedDict, total=False):
     classification    : dict       # from Classifier Agent
     severity_assessment: dict      # from Severity Agent
     retrieved_issues  : list       # from Retriever Agent (reranked)
+    evidence          : list       # tickets shown to the user AND the only ones Claude may cite
+    unknown_keys      : list       # ticket keys in the draft that are not in `evidence`
     draft_response    : str        # from Draft Response Agent
     confidence_score  : float      # from Draft Response Agent
     escalation_decision: dict      # from Escalation Agent
