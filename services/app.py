@@ -1830,14 +1830,8 @@ class FeedbackRequest(BaseModel):
     solution_snippet: Optional[str] = ""
 
 
-class ChatTurn(BaseModel):
-    role: str = Field(..., pattern="^(user|assistant)$")
-    content: str = Field(..., max_length=4000)
-
-
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
-    history: list[ChatTurn] = Field(default_factory=list, max_length=20)   # earlier turns of this chat
 
 
 class ReviewUpdateRequest(BaseModel):
@@ -2140,9 +2134,11 @@ async def chat(
         )
     tickets_block = "\n".join(ticket_lines) or "(none)"
 
+    # Earlier turns come from the database, not the browser: they survive a reload and can't be forged
+    stored = await loop.run_in_executor(_executor, db.list_chat_messages, analysis_id)
     history_text = "\n".join(
-        f"{'User' if turn.role == 'user' else 'You'}: {turn.content[:1500]}"
-        for turn in body.history[-10:]
+        f"{'User' if m['role'] == 'user' else 'You'}: {m['content'][:1500]}"
+        for m in stored[-10:]
     )
 
     assessment = _load_obj(analysis.get("severity_assessment"))
@@ -2197,7 +2193,23 @@ async def chat(
         raise HTTPException(status_code=502,
                             detail="The assistant is unavailable right now. Please try again.")
 
+    try:
+        await loop.run_in_executor(
+            _executor, db.add_chat_messages, analysis_id,
+            [("user", body.message), ("assistant", reply)],
+        )
+    except Exception:
+        logger.exception("Could not save chat turn for %s", analysis_id)   # the answer is still returned
+
     return {"reply": reply, "analysis_id": analysis_id}
+
+
+@app.get("/chat/{analysis_id}", tags=["chat"])
+async def chat_history(analysis_id: str):
+    """Earlier follow-up questions and answers, so the conversation survives a page reload."""
+    loop = asyncio.get_running_loop()
+    messages = await loop.run_in_executor(_executor, db.list_chat_messages, analysis_id)
+    return {"messages": messages}
 
 # ── Feedback ─────────────────────────────────────────────────────────────────
 

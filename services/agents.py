@@ -520,7 +520,8 @@ retrieved tickets directly match the exact error and component.]
 
 Keep the analysis focused:
 - In Recommended Fix, show only the corrected code. Do not show before-and-after versions of the same code.
-- Additional Checks: at most 5 one-line bullets."""
+- Additional Checks: at most 5 one-line bullets.
+- Put every piece of code in a fenced block with a language tag (for example ```java). Never write code as plain text."""
  
     # try:
     #     client   = get_claude()

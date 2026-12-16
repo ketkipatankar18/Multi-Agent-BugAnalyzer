@@ -1611,29 +1611,40 @@ const SECTION_PATTERNS = [
   { key: "Additional",      icon: "💡", color: "border-yellow-800/50", title: "Additional Checks",    defaultOpen: false },
 ]
 
+// A fenced code block that was cut off (odd number of ``` lines) would swallow the rest of the page
+function closeOpenFence(content: string): string {
+  const fences = content.split("\n").filter(l => l.trim().startsWith("```")).length
+  return fences % 2 === 1 ? content + "\n```" : content
+}
+
 function parseSections(text: string): Section[] {
   const sections: Section[] = []
   const lines    = text.split("\n")
   let current    = ""
   let currentIdx = -1
+  let inFence    = false   // a heading-like line inside a code block is code, not a section title
+
+  const push = () => {
+    if (currentIdx !== -1 && current.trim()) {
+      sections.push({ ...SECTION_PATTERNS[currentIdx], content: closeOpenFence(current.trim()) })
+    }
+  }
 
   for (const line of lines) {
-    const matchIdx = SECTION_PATTERNS.findIndex(p =>
+    const isFenceLine = line.trim().startsWith("```")
+    if (isFenceLine) inFence = !inFence
+    const matchIdx = (inFence || isFenceLine) ? -1 : SECTION_PATTERNS.findIndex(p =>
       line.toLowerCase().includes(p.key.toLowerCase()) &&
       (line.startsWith("#") || line.startsWith("**") || /^\d\./.test(line.trim()))
     )
     if (matchIdx !== -1) {
-      if (currentIdx !== -1 && current.trim()) {
-        sections.push({ ...SECTION_PATTERNS[currentIdx], content: current.trim() })
-      }
+      push()
       current = ""; currentIdx = matchIdx
     } else {
       current += line + "\n"
     }
   }
-  if (currentIdx !== -1 && current.trim()) {
-    sections.push({ ...SECTION_PATTERNS[currentIdx], content: current.trim() })
-  }
+  push()
 
   const seen    = new Set<string>()
   const deduped = sections.filter(sec => {
@@ -1742,6 +1753,11 @@ function FeedbackBar({ bugTitle, solution, analysisId }: { bugTitle: string; sol
 
 // ── Review status for escalated analyses ──────────────────────────────────────
 function ReviewStatusPill({ status }: { status: string | null }) {
+  if (status === "checking") return (
+    <span className="shrink-0 text-xs bg-gray-800 border border-gray-700 text-gray-400 px-3 py-1.5 rounded-lg">
+      Checking review status…
+    </span>
+  )
   if (status === "approved") return (
     <span className="shrink-0 text-xs bg-green-900/40 border border-green-700 text-green-400 px-3 py-1.5 rounded-lg">
       ✓ Approved by reviewer
@@ -1817,6 +1833,7 @@ export default function Results() {
   const [responseTime, setResponseTime]     = useState<number | null>(null)
   const [requestId, setRequestId]           = useState("")
   const [reviewStatus, setReviewStatus]     = useState<string | null>(null)
+  const [reviewNote, setReviewNote]         = useState("")
 
   // Live progress
   const [jobId, setJobId]                   = useState("")
@@ -1836,6 +1853,7 @@ export default function Results() {
   const router     = useRouter()
   const hasStarted = useRef(false)   // guards against React Strict Mode's double effect run
   const chatEndRef = useRef<HTMLDivElement>(null)
+  const chatTouched = useRef(false)   // true once the user has asked something in this visit
 
   // ── 1. Start a new job — or resume the existing one after a page refresh ──
   useEffect(() => {
@@ -1920,6 +1938,25 @@ export default function Results() {
     setStreamText("")
 
     let finished = false
+
+    // Ask the server for the review status right away, so a reload of an already
+    // reviewed analysis never flashes "Awaiting human review"
+    const loadReviewStatus = async (id: string) => {
+      try {
+        const res = await fetch(`${API_URL}/analyses/${id}`)
+        if (!res.ok) throw new Error(`status ${res.status}`)
+        const data = await res.json()
+        if (data.review_status === "approved" || data.review_status === "rejected") {
+          setReviewStatus(data.review_status)
+          setReviewNote(typeof data.reviewer_note === "string" ? data.reviewer_note : "")
+        } else {
+          setReviewStatus("pending")   // not reviewed yet: the 15s poll takes over
+        }
+      } catch {
+        setReviewStatus("pending")
+      }
+    }
+
     const es = new EventSource(`${API_URL}/jobs/${jobId}/stream`, { withCredentials: true })
 
     es.addEventListener("queued", () => setQueued(true))
@@ -1952,7 +1989,10 @@ export default function Results() {
       setConfidence(data.confidence_score ?? 0)
       setResponseTime(data.response_time_secs ?? null)
       setRequestId(data.request_id ?? "")
-      if (data.escalated) setReviewStatus("pending")
+      if (data.escalated) {
+        setReviewStatus("checking")
+        loadReviewStatus(data.request_id ?? "")
+      }
       setLoading(false)
     })
 
@@ -1993,6 +2033,7 @@ export default function Results() {
         const data = await res.json()
         if (data.review_status && data.review_status !== "pending") {
           setReviewStatus(data.review_status)
+          setReviewNote(typeof data.reviewer_note === "string" ? data.reviewer_note : "")
         }
       } catch {}
     }, 15000)
@@ -2001,12 +2042,32 @@ export default function Results() {
 
   // ── 4. Keep the newest chat message (or "Thinking…") in view ──────────────
   useEffect(() => {
+    if (!chatTouched.current) return   // messages restored after a reload must not scroll the page down
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
   }, [messages, chatLoading])
+
+  // ── 4b. Restore earlier follow-ups from the server (they survive a reload) ──
+  useEffect(() => {
+    if (!requestId) return
+    fetch(`${API_URL}/chat/${requestId}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (d && Array.isArray(d.messages) && d.messages.length > 0) {
+          setMessages(prev => (prev.length > 0 ? prev : d.messages))
+        }
+      })
+      .catch(() => {})
+  }, [requestId])
+
+  // ── 5. Always start at the top. The input page is usually scrolled down to reach
+  //       "Run analysis", and the browser can carry that position over to this page.
+  useEffect(() => { window.scrollTo(0, 0) }, [])
+  useEffect(() => { if (!loading) window.scrollTo(0, 0) }, [loading])   // and again when the result replaces the progress view
 
   // ── Follow-up chat ────────────────────────────────────────────────────────
   const handleFollowUp = async () => {
     if (!followUp.trim() || chatLoading) return
+    chatTouched.current = true
     setChatLoading(true)
     const userMsg     = { role: "user", content: followUp }
     const newMessages = [...messages, userMsg]
@@ -2094,6 +2155,12 @@ export default function Results() {
               </div>
               <ReviewStatusPill status={reviewStatus} />
             </div>
+            {reviewNote.trim() && (reviewStatus === "approved" || reviewStatus === "rejected") && (
+              <div className="mt-3 pt-3 border-t border-orange-800/40">
+                <p className="text-xs text-orange-300/70 mb-1">Reviewer's note</p>
+                <p className="text-sm text-gray-200 whitespace-pre-wrap">{reviewNote}</p>
+              </div>
+            )}
           </div>
         )}
 

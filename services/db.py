@@ -868,6 +868,16 @@ _SCHEMA: list[str] = [
         created_at    TEXT    NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        id          BIGSERIAL PRIMARY KEY,
+        analysis_id TEXT NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+        role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        content     TEXT NOT NULL,
+        created_at  TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chat_analysis ON chat_messages(analysis_id, id)",
 ]
 
 
@@ -963,7 +973,7 @@ def get_analysis_status(analysis_id: str) -> dict | None:
             cur.execute(
                 """
                 SELECT a.id, a.escalated,
-                       r.status AS review_status, r.reviewed_at
+                       r.status AS review_status, r.reviewed_at, r.reviewer_note
                 FROM   analyses a
                 LEFT JOIN review_queue r ON r.id = a.id
                 WHERE  a.id = %s
@@ -979,6 +989,7 @@ def get_analysis_status(analysis_id: str) -> dict | None:
         "escalated"    : bool(row["escalated"]),
         "review_status": row["review_status"],
         "reviewed_at"  : row["reviewed_at"],
+        "reviewer_note": row["reviewer_note"] or "",
     }
 
 
@@ -1174,6 +1185,42 @@ def list_analyses(limit: int = 50) -> list[dict]:
                 LIMIT  %s
                 """,
                 (limit,),
+            )
+            rows = cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# chat_messages — follow-up conversation for one analysis
+# ---------------------------------------------------------------------------
+
+def add_chat_messages(analysis_id: str, turns: list[tuple[str, str]]) -> None:
+    """Save one exchange (question + answer) in a single transaction, in order."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for role, content in turns:
+                cur.execute(
+                    """
+                    INSERT INTO chat_messages (analysis_id, role, content, created_at)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (analysis_id, role, content, _now()),
+                )
+
+
+def list_chat_messages(analysis_id: str, limit: int = 100) -> list[dict]:
+    """Earlier follow-up messages, oldest first, as [{role, content}]."""
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT role, content
+                FROM   chat_messages
+                WHERE  analysis_id = %s
+                ORDER  BY id
+                LIMIT  %s
+                """,
+                (analysis_id, limit),
             )
             rows = cur.fetchall()
     return [dict(r) for r in rows]
