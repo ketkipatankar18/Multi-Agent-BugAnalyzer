@@ -2247,7 +2247,7 @@ export default function Results() {
         {/* Escalation banner */}
         {escalated && (
           <div className="bg-orange-900/20 border border-orange-800 rounded-xl px-5 py-4">
-            <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
               <div>
                 <div className="flex items-center gap-2 mb-1">
                   <span>⚠️</span>
@@ -2300,8 +2300,8 @@ export default function Results() {
 
               <div className="divide-y divide-gray-800/50">
                 {(showAll ? tickets : tickets.slice(0, 8)).map((t, i) => (
-                  <div key={i} className="flex items-center justify-between px-5 py-2.5 hover:bg-gray-800/30 transition-colors">
-                    <div className="flex items-center gap-3 min-w-0">
+                  <div key={i} className="flex flex-col items-start gap-1.5 px-5 py-2.5 hover:bg-gray-800/30 transition-colors sm:flex-row sm:items-center sm:justify-between sm:gap-0">
+                    <div className="flex w-full min-w-0 items-center gap-3 sm:w-auto">
                       <a
                         href={`https://issues.apache.org/jira/browse/${t.key}`}
                         target="_blank"
@@ -2311,7 +2311,7 @@ export default function Results() {
                       </a>
                       <p className="text-sm text-gray-300 truncate">{t.summary}</p>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0 ml-4">
+                    <div className="flex shrink-0 flex-wrap items-center gap-3 sm:ml-4">
                       {t.cited && (
                         <span className="text-xs px-1.5 py-0.5 rounded border border-green-800 bg-green-900/30 text-green-400">cited</span>
                       )}
@@ -2347,8 +2347,8 @@ export default function Results() {
               {messages.map((m, i) => (
                 <div key={i} className={`rounded-lg px-4 py-3 text-sm ${
                   m.role === "user"
-                    ? "bg-blue-900/30 border border-blue-800/50 ml-8"
-                    : "bg-gray-800 border border-gray-700/50 mr-8"
+                    ? "bg-blue-900/30 border border-blue-800/50 ml-4 sm:ml-8"
+                    : "bg-gray-800 border border-gray-700/50 mr-4 sm:mr-8"
                 }`}>
                   <span className="text-xs text-gray-500 block mb-1">{m.role === "user" ? "You" : "BugAnalyzer"}</span>
                   {m.role === "assistant" ? <MD>{m.content}</MD> : <p className="text-gray-200">{m.content}</p>}
@@ -2360,7 +2360,7 @@ export default function Results() {
                 </div>
               ))}
               {chatLoading && (
-                <div className="rounded-lg px-4 py-3 text-sm bg-gray-800 border border-gray-700/50 mr-8">
+                <div className="rounded-lg px-4 py-3 text-sm bg-gray-800 border border-gray-700/50 mr-4 sm:mr-8">
                   <span className="text-xs text-gray-500 block mb-1">BugAnalyzer</span>
                   <div className="flex items-center gap-2 text-gray-400">
                     <span>Thinking</span>
@@ -2379,7 +2379,7 @@ export default function Results() {
           <div className="flex gap-2">
             <input
               disabled={chatLoading}
-              className="flex-1 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2.5 text-white placeholder-gray-600 focus:outline-none focus:border-blue-500 text-sm transition-colors disabled:opacity-50"
+              className="min-w-0 flex-1 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2.5 text-white placeholder-gray-600 focus:outline-none focus:border-blue-500 text-sm transition-colors disabled:opacity-50"
               placeholder={chatLoading ? "Waiting for the answer…" : "e.g. How do I apply this fix on Windows?"}
               value={followUp}
               onChange={e => setFollowUp(e.target.value)}

@@ -13,7 +13,7 @@ function NavTab({ href, label, active }: { href: string; label: string; active: 
     <Link
       href={href}
       aria-current={active ? "page" : undefined}
-      className={`rounded-md px-2.5 py-1 text-sm font-medium transition-colors ${
+      className={`whitespace-nowrap rounded-md px-2.5 py-1 text-sm font-medium transition-colors ${
         active ? "bg-gray-800 text-white" : "text-gray-400 hover:text-white hover:bg-gray-800/60"
       }`}
     >
@@ -23,12 +23,13 @@ function NavTab({ href, label, active }: { href: string; label: string; active: 
 }
 
 // Logo + name; links home. The logo file is frontend/public/logo.png
-function Brand() {
+// On a phone the logged-in header is crowded, so there (compact) only the logo shows.
+function Brand({ compact = false }: { compact?: boolean }) {
   return (
-    <Link href="/" className="flex items-center gap-2 text-lg font-bold text-white tracking-tight" aria-label="BugAnalyzer home">
+    <Link href="/" className="flex shrink-0 items-center gap-2 text-lg font-bold text-white tracking-tight" aria-label="BugAnalyzer home">
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img src="/logo.png" alt="" width={28} height={28} className="h-7 w-7" />
-      <span>BugAnalyzer</span>
+      <span className={compact ? "hidden sm:inline" : "max-[359px]:hidden"}>BugAnalyzer</span>
     </Link>
   )
 }
@@ -72,11 +73,11 @@ export default function NavBar() {
   // Not logged in — title, Search, and a subtle admin login link
   if (!user) return (
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
-      <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
+      <div className="mx-auto flex h-12 max-w-5xl items-center gap-2 px-4 sm:gap-4">
         <Brand />
         {tabs}
         <div className="flex-1" />
-        <Link href="/login" className="text-sm font-medium text-gray-400 hover:text-white transition-colors">
+        <Link href="/login" className="whitespace-nowrap text-sm font-medium text-gray-400 hover:text-white transition-colors">
           Admin Login
         </Link>
       </div>
@@ -86,17 +87,18 @@ export default function NavBar() {
   // Logged in
   return (
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
-      <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
-        <Brand />
+      <div className="mx-auto flex h-12 max-w-5xl items-center gap-2 px-4 sm:gap-4">
+        <Brand compact />
         {tabs}
         <div className="flex-1" />
-        <div className="flex items-center gap-2">
+        {/* name and role only where there is room; "Log out" must always stay on screen */}
+        <div className="hidden items-center gap-2 sm:flex">
           <span className="text-sm text-gray-400">{user.username}</span>
           <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
             user.role === "admin" ? "bg-orange-500/20 text-orange-400" : "bg-gray-700 text-gray-400"
           }`}>{user.role}</span>
         </div>
-        <button onClick={logout} className="text-sm text-gray-500 hover:text-red-400 transition-colors">
+        <button onClick={logout} className="shrink-0 whitespace-nowrap text-sm text-gray-500 hover:text-red-400 transition-colors">
           Log out
         </button>
       </div>

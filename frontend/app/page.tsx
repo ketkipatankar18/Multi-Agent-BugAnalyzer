@@ -250,8 +250,8 @@ export default function Home() {
               />
             </div>
 
-            <div className="flex gap-3 pt-1">
-              <div className="w-44">
+            <div className="flex flex-col gap-3 pt-1 sm:flex-row">
+              <div className="w-full sm:w-44">
                 <label className="block text-sm font-medium text-gray-300 mb-1.5">Priority</label>
                 {/* appearance-none hides the browser's own arrow, which sits hard against the edge; ours is inset */}
                 <div className="relative">
@@ -288,7 +288,7 @@ export default function Home() {
                   )}
                   <button
                     onClick={handleSubmit}
-                    className="flex-1 h-[42px] flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg text-sm transition-colors"
+                    className="flex-1 h-[42px] flex items-center justify-center gap-2 whitespace-nowrap bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg text-sm transition-colors"
                   >
                     <span>Run Analysis</span>
                     {/* An icon, not the "→" text character, which sits below the text baseline in some fonts */}

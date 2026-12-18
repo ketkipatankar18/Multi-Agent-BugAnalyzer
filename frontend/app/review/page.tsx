@@ -509,9 +509,9 @@ export default function ReviewQueue() {
                       className={`bg-gray-900 border rounded-xl p-5 cursor-pointer transition-all hover:border-orange-700 ${
                         selected?.id === item.id ? "border-orange-700 bg-orange-900/10" : "border-orange-800/50"
                       }`}>
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="flex-1">
-                          <div className="flex items-center gap-2 mb-2">
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 mb-2">
                             <span className="text-xs font-medium px-2 py-0.5 rounded border bg-orange-900/40 text-orange-400 border-orange-800">
                               ⚠ Escalated
                             </span>
@@ -534,9 +534,9 @@ export default function ReviewQueue() {
                             ))}
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
+                        <div className="flex flex-wrap gap-x-3 sm:block sm:shrink-0 sm:text-right">
                           <p className="text-xs text-gray-600">{new Date(item.timestamp).toLocaleString()}</p>
-                          <p className="text-xs text-gray-600 mt-1">confidence {(item.confidence * 100).toFixed(0)}%</p>
+                          <p className="text-xs text-gray-600 sm:mt-1">confidence {(item.confidence * 100).toFixed(0)}%</p>
                         </div>
                       </div>
 
@@ -568,7 +568,7 @@ export default function ReviewQueue() {
                                   onChange={e => setReviewNote(e.target.value)}
                                 />
                               </div>
-                              <div className="flex gap-3">
+                              <div className="flex flex-col gap-3 sm:flex-row">
                                 <button
                                   disabled={submitting}
                                   onClick={() => handleDecision(item.id, "approved")}
@@ -634,9 +634,9 @@ export default function ReviewQueue() {
                         {/* Summary row — click to expand */}
                         <button
                           onClick={() => setExpandedId(isOpen ? null : item.id)}
-                          className="w-full px-5 py-3 flex items-center justify-between gap-4 text-left hover:bg-gray-800/30 rounded-xl transition-colors"
+                          className="w-full px-5 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-left hover:bg-gray-800/30 rounded-xl transition-colors"
                         >
-                          <p className="text-sm text-gray-300 truncate">{item.bug_title || "Untitled bug"}</p>
+                          <p className="w-full min-w-0 truncate text-sm text-gray-300 sm:w-auto sm:flex-1">{item.bug_title || "Untitled bug"}</p>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className={`text-xs font-medium px-2 py-0.5 rounded border ${
                               item.status === "approved"
