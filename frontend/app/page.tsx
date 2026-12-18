@@ -170,7 +170,7 @@ export default function Home() {
                   Built for teams too. Swap in your company&apos;s resolved bug history as the knowledge base and every engineer gets instant access to fixes your team has already figured out. No more rediscovering fixes your team already found.
                 </p>
                 <p className="text-gray-400 text-sm leading-relaxed mt-3">
-                  Security-related and low-confidence results are flagged for human review. The review queue is private to the project owner, so you won't see it. A flagged result shows "Awaiting human review" until the owner decides.
+                  Security-related and low-confidence results are flagged for human review. The review queue is private to the project owner, so you won&apos;t see it. A flagged result shows &quot;Awaiting human review&quot; until the owner decides.
                 </p>
                 <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-gray-500 pt-1 border-t border-gray-800/60">
                   <span className="pt-2">✦ Root cause analysis with fix suggestions</span>
@@ -253,15 +253,25 @@ export default function Home() {
             <div className="flex gap-3 pt-1">
               <div className="w-44">
                 <label className="block text-sm font-medium text-gray-300 mb-1.5">Priority</label>
-                <select
-                  className="w-full h-[42px] bg-gray-950 border border-gray-700 rounded-lg px-3 text-white focus:outline-none focus:border-blue-500 text-sm transition-colors"
-                  value={priority}
-                  onChange={e => setPriority(e.target.value)}
-                >
-                  {["Blocker", "Critical", "Major", "Minor", "Trivial"].map(p => (
-                    <option key={p} value={p}>{p}</option>
-                  ))}
-                </select>
+                {/* appearance-none hides the browser's own arrow, which sits hard against the edge; ours is inset */}
+                <div className="relative">
+                  <select
+                    className="w-full h-[42px] appearance-none bg-gray-950 border border-gray-700 rounded-lg pl-3 pr-9 text-white focus:outline-none focus:border-blue-500 text-sm transition-colors cursor-pointer"
+                    value={priority}
+                    onChange={e => setPriority(e.target.value)}
+                  >
+                    {["Blocker", "Critical", "Major", "Minor", "Trivial"].map(p => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                  <svg
+                    className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400"
+                    viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8"
+                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+                  >
+                    <path d="M4 6l4 4 4-4" />
+                  </svg>
+                </div>
               </div>
 
               <div className="flex-1 flex flex-col justify-end">
