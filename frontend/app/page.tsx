@@ -169,6 +169,9 @@ export default function Home() {
                 <p className="text-gray-400 text-sm leading-relaxed mt-3">
                   Built for teams too. Swap in your company&apos;s resolved bug history as the knowledge base and every engineer gets instant access to fixes your team has already figured out. No more rediscovering fixes your team already found.
                 </p>
+                <p className="text-gray-400 text-sm leading-relaxed mt-3">
+                  Security-related and low-confidence results are flagged for human review. The review queue is private to the project owner, so you won't see it. A flagged result shows "Awaiting human review" until the owner decides.
+                </p>
                 <div className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-gray-500 pt-1 border-t border-gray-800/60">
                   <span className="pt-2">✦ Root cause analysis with fix suggestions</span>
                   <span className="pt-2">✦ Similar resolved tickets from open-source</span>
