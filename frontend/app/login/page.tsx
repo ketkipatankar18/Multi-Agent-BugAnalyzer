@@ -1,6 +1,7 @@
 "use client"
 import { useEffect, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
+import Link from "next/link"
 import { apiFetch, setToken } from "@/lib/api"
 
 // Only allow redirects to pages on this site — never to another domain
@@ -64,7 +65,11 @@ export default function Login() {
       </nav> */}
       <nav className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900">
         <div className="mx-auto flex h-12 max-w-5xl items-center px-4">
-          <span className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</span>
+          <Link href="/" className="flex items-center gap-2 text-lg font-bold text-white tracking-tight" aria-label="BugAnalyzer home">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo.png" alt="" width={28} height={28} className="h-7 w-7" />
+            <span>BugAnalyzer</span>
+          </Link>
           <div className="flex-1" />
           <button onClick={() => router.push("/")}
             className="text-sm font-medium text-gray-400 hover:text-white transition-colors">
