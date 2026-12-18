@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="frontend/public/logo.png" alt="BugAnalyzer logo" width="96">
-</p>
-
-# BugAnalyzer — Multi-Agent System for Automated Bug Resolution
+# <img src="frontend/public/logo.png" alt="BugAnalyzer logo" width="36" height="36" align="absmiddle"> BugAnalyzer — Multi-Agent System for Automated Bug Resolution
 
 A 5-agent LangGraph pipeline that analyzes software bugs against 100k resolved Apache JIRA tickets and returns a structured root cause analysis, a fix recommendation, and an independently assessed priority — with human-in-the-loop escalation for security and low-confidence cases.
 
