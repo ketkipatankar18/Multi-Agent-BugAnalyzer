@@ -444,8 +444,8 @@ These tools are passed to Claude via Anthropic's tool_use API so Claude
 decides when to call them — not your code. That's what makes it agentic.
 
 Four tools:
-    get_ticket_details   — look up a specific ticket by key (SQLite, indexed)
-    search_full_dataset  — BM25-ranked full-text search over the 100k corpus (SQLite FTS5)
+    get_ticket_details   — look up a specific ticket by key (PostgreSQL, indexed)
+    search_full_dataset  — ranked full-text search over the 100k corpus (PostgreSQL full-text search)
     notify_reviewer      — send Slack notification on escalation
     create_jira_ticket   — create real Jira ticket on escalation
 
@@ -459,20 +459,21 @@ import os
 import re
 import json
 import httpx
-import sqlite3
+import psycopg2
+import psycopg2.extras
 from base64 import b64encode
-from contextlib import closing
 from datetime import datetime, timedelta
 from logger import get_logger
+import db
 log = get_logger(__name__)
 
-# ── Ticket database (SQLite, built by load_tickets.py) ────────────────────────
-def _tickets_conn() -> sqlite3.Connection:
-    """Read-only connection to the tickets DB. Opened per call — cheap and thread-safe."""
-    path = os.environ.get("TICKETS_DB_PATH", "data/tickets.db")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+# ── Ticket table (PostgreSQL, built by load_tickets_pg.py) ────────────────────
+def _query(sql: str, params: tuple) -> list[dict]:
+    """Run one read-only query on the app's shared connection pool; rows come back as dicts."""
+    with db.get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
 
 # ── TTL Cache ──────────────────────────────────────────────────────────────────
 _cache: dict = {}
@@ -504,7 +505,7 @@ class CircuitBreaker:
 
     def is_open(self) -> bool:
         if self.open and self.last_failure:
-            if (datetime.now() - self.last_failure).seconds > self.recovery_timeout:
+            if (datetime.now() - self.last_failure).total_seconds() > self.recovery_timeout:
                 self.open     = False
                 self.failures = 0
                 log.info("[CircuitBreaker] Half-open — retrying")
@@ -533,7 +534,7 @@ def _flag(name: str, default: str = "true") -> bool:
 # ══════════════════════════════════════════════════════════════════════════════
 # TOOL 1 — get_ticket_details
 # Claude calls this when it wants more info about a specific ticket it mentions.
-# Primary-key lookup in SQLite — O(log n). TTL cache makes repeats instant.
+# Primary-key lookup in PostgreSQL — O(log n). TTL cache makes repeats instant.
 # ══════════════════════════════════════════════════════════════════════════════
 def get_ticket_details(ticket_key: str) -> dict:
     """
@@ -549,15 +550,14 @@ def get_ticket_details(ticket_key: str) -> dict:
         return cached
 
     try:
-        with closing(_tickets_conn()) as conn:
-            row = conn.execute(
-                "SELECT key, summary, priority, resolution, discussion "
-                "FROM tickets WHERE key = ?",
-                (key,),
-            ).fetchone()
-    except sqlite3.Error as e:
+        rows = _query(
+            "SELECT key, summary, priority, resolution, discussion FROM tickets WHERE key = %s",
+            (key,),
+        )
+    except psycopg2.Error as e:
         log.warning(f"[MCP:get_ticket_details] DB error — {e}")
         return {"error": "Ticket database not available"}
+    row = rows[0] if rows else None
 
     if row is None:
         return {"error": f"Ticket {key} not found in local database"}
@@ -575,7 +575,7 @@ def get_ticket_details(ticket_key: str) -> dict:
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TOOL 2 — search_full_dataset
-# Full-text keyword search (SQLite FTS5, BM25-ranked) — complements Weaviate.
+# Full-text keyword search (PostgreSQL tsvector + GIN index, ts_rank-ranked) — complements Weaviate.
 # Weaviate finds by meaning; this finds exact terms like exception names.
 # Claude calls this when Weaviate results feel insufficient.
 # ══════════════════════════════════════════════════════════════════════════════
@@ -592,28 +592,27 @@ def search_full_dataset(keywords: str, max_results: int = 5) -> list:
         log.info(f"[MCP:search_full_dataset] Cache hit — '{keywords}'")
         return cached
 
-    # Quote each term so FTS5 operators/punctuation in the input can't break the query
+    # Keep only letters, digits and underscores, so tsquery operators/punctuation in the
+    # input can't break (or alter) the query
     terms = re.findall(r"[A-Za-z0-9_]+", keywords)
     if not terms:
         return []
-    and_query = " ".join(f'"{t}"' for t in terms)
-    or_query  = " OR ".join(f'"{t}"' for t in terms)
+    and_query = " & ".join(terms)
+    or_query  = " | ".join(terms)
 
     sql = """
-        SELECT t.key, t.summary, t.priority, t.resolution,
-               substr(t.discussion, 1, 300) AS discussion
-        FROM tickets_fts
-        JOIN tickets t ON t.rowid = tickets_fts.rowid
-        WHERE tickets_fts MATCH ?
-        ORDER BY rank            -- BM25 relevance
-        LIMIT ?
+        SELECT key, summary, priority, resolution,
+               left(discussion, 300) AS discussion
+        FROM tickets
+        WHERE tsv @@ to_tsquery('english', %s)
+        ORDER BY ts_rank(tsv, to_tsquery('english', %s)) DESC
+        LIMIT %s
     """
     try:
-        with closing(_tickets_conn()) as conn:
-            rows = conn.execute(sql, (and_query, max_results)).fetchall()
-            if not rows and len(terms) > 1:
-                rows = conn.execute(sql, (or_query, max_results)).fetchall()
-    except sqlite3.Error as e:
+        rows = _query(sql, (and_query, and_query, max_results))
+        if not rows and len(terms) > 1:
+            rows = _query(sql, (or_query, or_query, max_results))
+    except psycopg2.Error as e:
         log.warning(f"[MCP:search_full_dataset] DB error — {e}")
         return []
 
@@ -749,14 +748,16 @@ def create_jira_ticket(
         "Content-Type" : "application/json"
     }
 
-    # Map internal severity names to Jira priority values
+    # Map the priority names used here (the form's Blocker/Critical/Major/Minor/Trivial, plus
+    # High/Medium/Low) onto the names this Jira project accepts: Highest, High, Medium, Low, Lowest
     priority_map = {
-        "Critical": "Critical", "High": "High",
-        "Medium"  : "Medium",   "Low" : "Low",
-        "Blocker" : "Highest",  "Major": "High",
-        "Minor"   : "Low",      "Trivial": "Lowest"
+        "blocker": "Highest", "critical": "Highest",
+        "high"   : "High",    "major"   : "High",
+        "medium" : "Medium",
+        "low"    : "Low",     "minor"   : "Low",
+        "trivial": "Lowest",
     }
-    jira_priority = priority_map.get(priority, "Medium")
+    jira_priority = priority_map.get(str(priority).strip().lower(), "Medium")
 
     payload = {
         "fields": {
@@ -791,7 +792,11 @@ def create_jira_ticket(
             "url"       : f"{base_url}/browse/{ticket_key}"
         }
     except Exception as e:
-        jira_breaker.record_failure()
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        # Jira answered and said no to OUR request (400/401/403/404...): it is up, so only
+        # timeouts, 5xx and 429 (rate limited) count toward opening the breaker
+        if status is None or status >= 500 or status == 429:
+            jira_breaker.record_failure()
         if hasattr(e, 'response') and e.response is not None:
             log.warning(f"[MCP:create_jira_ticket] Response body: {e.response.text}")
         log.warning(f"[MCP:create_jira_ticket] Failed — {e}")

@@ -1830,8 +1830,39 @@ class FeedbackRequest(BaseModel):
     solution_snippet: Optional[str] = ""
 
 
+# Why a user marked a follow-up answer 👎, and what the retry should do about it
+RETRY_REASONS = {
+    "wrong_info": {
+        "label": "Wrong or invented ticket info",
+        "instruction": "Use only the tickets listed above and the previous analysis. Remove anything they do not "
+                       "support, and where something cannot be confirmed from them, say so plainly.",
+    },
+    "off_topic": {
+        "label": "Didn't answer my question",
+        "instruction": "Re-read the question and answer exactly what was asked, directly, in the first sentence.",
+    },
+    "incomplete": {
+        "label": "Incomplete",
+        "instruction": "Give a complete answer, including every step and all code, with nothing left out or cut short.",
+    },
+    "other": {
+        "label": "Other",
+        "instruction": "Try again, more carefully and more clearly.",
+    },
+}
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=2000)
+    message: str = Field("", max_length=2000)
+    # Set together to ask for a second attempt at the latest answer (after a 👎)
+    retry_of: Optional[int] = None
+    reason: Optional[str] = None
+
+
+class VoteRequest(BaseModel):
+    message_id: int
+    vote: str = Field(..., pattern="^(up|down)$")
+    reason: Optional[str] = None
 
 
 class ReviewUpdateRequest(BaseModel):
@@ -2136,9 +2167,45 @@ async def chat(
 
     # Earlier turns come from the database, not the browser: they survive a reload and can't be forged
     stored = await loop.run_in_executor(_executor, db.list_chat_messages, analysis_id)
+
+    retry_reason = None      # set only when this request is a second attempt after a 👎
+    retry_block = ""
+    if body.retry_of is not None:
+        retry_reason = RETRY_REASONS.get(body.reason or "")
+        if retry_reason is None:
+            raise HTTPException(status_code=400, detail="Unknown reason")
+        answers = [m for m in stored if m["role"] == "assistant"]
+        target = answers[-1] if answers else None
+        if target is None or target["id"] != body.retry_of:
+            raise HTTPException(status_code=409, detail="Only the latest answer can be retried")
+        if target.get("is_retry"):
+            raise HTTPException(status_code=409, detail="This answer was already a second attempt")
+        before = stored[:stored.index(target)]
+        asked = next((m for m in reversed(before) if m["role"] == "user"), None)
+        if asked is None:
+            raise HTTPException(status_code=409, detail="Could not find the question to retry")
+        question = asked["content"]
+        history_src = before[:before.index(asked)]       # turns before the question being retried
+        retry_block = (
+            f"The user marked your previous answer to this question as unhelpful: {retry_reason['label']}.\n"
+            f"Your previous answer was:\n{(target['content'] or '')[:6000]}\n\n"
+            f"Answer the same question again. {retry_reason['instruction']}\n\n"
+        )
+        # Record the 👎 first, so it is kept even if the second attempt fails
+        try:
+            await loop.run_in_executor(_executor, db.set_chat_vote,
+                                       analysis_id, body.retry_of, "down", body.reason)
+        except Exception:
+            logger.exception("Could not save vote for %s", analysis_id)
+    else:
+        if not body.message.strip():
+            raise HTTPException(status_code=400, detail="Message is required")
+        question = body.message
+        history_src = stored
+
     history_text = "\n".join(
         f"{'User' if m['role'] == 'user' else 'You'}: {m['content'][:1500]}"
-        for m in stored[-10:]
+        for m in history_src[-10:]
     )
 
     assessment = _load_obj(analysis.get("severity_assessment"))
@@ -2148,12 +2215,32 @@ async def chat(
         f"Reasoning: {assessment.get('reasoning') or 'n/a'}\n\n"
     ) if assessment else ""
 
+    reason_words = {
+        "low_confidence": "the analysis confidence was low",
+        "high_severity_immediate": "the severity assessment called for immediate attention",
+        "sla_risk": "SLA risk",
+        "security_issue": "a security issue was identified",
+        "security_keywords_detected": "security-related keywords were found in the report",
+        "no_similar_issues_found": "no similar past tickets were found",
+        "urgent_sentiment_detected": "the report reads as urgent",
+    }
+    reasons = _load_list(analysis.get("escalation_reasons"))
+    if analysis.get("escalated"):
+        escalation_block = (
+            "Human review: this analysis was flagged for human review. Reasons: "
+            + (", ".join(reason_words.get(r, str(r).replace("_", " ")) for r in reasons) or "not recorded")
+            + ".\n\n"
+        )
+    else:
+        escalation_block = "Human review: this analysis was not flagged for human review.\n\n"
+
     context = (
         f"Bug: {analysis.get('bug_title', '')}\n"
         f"Category: {analysis.get('category') or 'unknown'} | "
         f"Severity: {analysis.get('severity') or 'unknown'}\n"
         f"{priority_block}"
-        f"Previous analysis:\n{(analysis.get('draft_response') or '')[:3000]}\n\n"
+        f"{escalation_block}"
+        f"Previous analysis (complete, as shown to the user):\n{(analysis.get('draft_response') or '')[:30000]}\n\n"
         f"Tickets used for this analysis (numbered in the same order as the Supporting Evidence panel the user sees):\n{tickets_block}"
     )
     prompt = (
@@ -2165,20 +2252,30 @@ async def chat(
         f"- State a ticket's priority, resolution or fix only as given in the list. Say a ticket was fixed "
         f"'the same way' only if its discussion says so; otherwise say it is a similar error.\n"
         f"- If none of the tickets is a close match to the bug, say that plainly.\n"
+        f"- When comparing a ticket with the user's bug, check what kind of system each one is "
+        f"(for example a database connection pool versus a messaging-client pool, or a different library or "
+        f"component). If they differ, say so first. Call a ticket 'the same problem' or 'the same mechanism' only "
+        f"if its discussion clearly shows that; otherwise say it is similar at best. Do not say a ticket's fix "
+        f"supports or mirrors the recommended fix unless its discussion actually describes that fix.\n"
+        f"- If asked which ticket is closest, name the most similar one but say how it differs from the bug, "
+        f"and whether it is really a close match. Do not rank tickets as if they were all strong matches.\n"
+        f"- For questions about why the analysis was flagged for human review, use the 'Human review' line above.\n"
+        f"- If asked about the analysis, answer from the complete previous analysis above, including its code.\n"
         f"- For questions about priority, use the priority assessment above and the JIRA names "
         f"(Blocker, Critical, Major, Minor, Trivial), not P1/P2.\n"
         f"- If asked about a ticket key that is not in the list, say it was not among the tickets "
         f"used for this analysis. Do not guess what it contains, and do not say the earlier analysis was wrong.\n\n"
         f"{('Conversation so far:' + chr(10) + history_text + chr(10) + chr(10)) if history_text else ''}"
         f"Use the conversation so far to understand what the user means by words like 'it', 'that one' or 'the first'.\n\n"
-        f"User follow-up question: {body.message}\n\n"
-        f"Provide a concise, accurate response."
+        f"{retry_block}"
+        f"User follow-up question: {question}\n\n"
+        f"{'Provide an accurate response.' if retry_reason else 'Provide a concise, accurate response.'}"
     )
 
     def _ask() -> str:
         from langchain_anthropic import ChatAnthropic
         llm = ChatAnthropic(model="claude-sonnet-4-6", temperature=0.3,
-                            max_tokens=1024, timeout=30)
+                            max_tokens=2048 if retry_reason else 1024, timeout=30)
         content = llm.invoke(prompt).content
         if isinstance(content, list):   # content blocks -> plain text
             content = "".join(
@@ -2193,15 +2290,43 @@ async def chat(
         raise HTTPException(status_code=502,
                             detail="The assistant is unavailable right now. Please try again.")
 
+    user_text = f"Try again ({retry_reason['label']})" if retry_reason else question
+    ids: list = []
     try:
-        await loop.run_in_executor(
+        ids = await loop.run_in_executor(
             _executor, db.add_chat_messages, analysis_id,
-            [("user", body.message), ("assistant", reply)],
+            [("user", user_text), ("assistant", reply)], bool(retry_reason),
         )
     except Exception:
         logger.exception("Could not save chat turn for %s", analysis_id)   # the answer is still returned
 
-    return {"reply": reply, "analysis_id": analysis_id}
+    # Without ids (save failed) the page simply shows no 👍/👎 for this answer
+    return {
+        "reply"          : reply,
+        "analysis_id"    : analysis_id,
+        "user_message_id": ids[0] if len(ids) == 2 else None,
+        "message_id"     : ids[1] if len(ids) == 2 else None,
+        "is_retry"       : bool(retry_reason),
+    }
+
+
+@app.post("/chat/{analysis_id}/vote", tags=["chat"])
+@limiter.limit(CHAT_RATE)
+async def chat_vote(
+    request: Request,
+    analysis_id: str,
+    body: VoteRequest = Body(...),
+):
+    """Record 👍/👎 (and, for 👎, the reason) on one follow-up answer."""
+    if body.vote == "down" and body.reason is not None and body.reason not in RETRY_REASONS:
+        raise HTTPException(status_code=400, detail="Unknown reason")
+    loop = asyncio.get_running_loop()
+    ok = await loop.run_in_executor(
+        _executor, db.set_chat_vote, analysis_id, body.message_id, body.vote, body.reason,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Answer not found")
+    return {"status": "recorded", "message_id": body.message_id, "vote": body.vote}
 
 
 @app.get("/chat/{analysis_id}", tags=["chat"])

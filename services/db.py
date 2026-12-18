@@ -878,6 +878,9 @@ _SCHEMA: list[str] = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_chat_analysis ON chat_messages(analysis_id, id)",
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS vote TEXT CHECK (vote IN ('up', 'down'))",
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS vote_reason TEXT",
+    "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_retry BOOLEAN NOT NULL DEFAULT FALSE",
 ]
 
 
@@ -1002,6 +1005,7 @@ def get_analysis(analysis_id: str) -> dict | None:
                 SELECT id, bug_title, issue_description, stack_trace,
                        user_priority, draft_response,
                        category, severity, confidence,
+                       escalated, escalation_reasons,
                        evidence, retrieved_issues, severity_assessment
                 FROM   analyses
                 WHERE  id = %s
@@ -1194,27 +1198,39 @@ def list_analyses(limit: int = 50) -> list[dict]:
 # chat_messages — follow-up conversation for one analysis
 # ---------------------------------------------------------------------------
 
-def add_chat_messages(analysis_id: str, turns: list[tuple[str, str]]) -> None:
-    """Save one exchange (question + answer) in a single transaction, in order."""
+def add_chat_messages(
+    analysis_id: str,
+    turns: list[tuple[str, str]],
+    retry: bool = False,
+) -> list[int]:
+    """
+    Save one exchange (question + answer) in a single transaction, in order.
+    Returns the new row ids in the same order. With retry=True the assistant row
+    is marked as a retry, so it can't be retried again.
+    """
+    ids: list[int] = []
     with get_conn() as conn:
         with conn.cursor() as cur:
             for role, content in turns:
                 cur.execute(
                     """
-                    INSERT INTO chat_messages (analysis_id, role, content, created_at)
-                    VALUES (%s, %s, %s, %s)
+                    INSERT INTO chat_messages (analysis_id, role, content, created_at, is_retry)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id
                     """,
-                    (analysis_id, role, content, _now()),
+                    (analysis_id, role, content, _now(), bool(retry and role == "assistant")),
                 )
+                ids.append(cur.fetchone()[0])
+    return ids
 
 
 def list_chat_messages(analysis_id: str, limit: int = 100) -> list[dict]:
-    """Earlier follow-up messages, oldest first, as [{role, content}]."""
+    """Earlier follow-up messages, oldest first, with the vote (if any) on each answer."""
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT role, content
+                SELECT id, role, content, vote, vote_reason, is_retry
                 FROM   chat_messages
                 WHERE  analysis_id = %s
                 ORDER  BY id
@@ -1224,3 +1240,26 @@ def list_chat_messages(analysis_id: str, limit: int = 100) -> list[dict]:
             )
             rows = cur.fetchall()
     return [dict(r) for r in rows]
+
+
+def set_chat_vote(
+    analysis_id: str,
+    message_id: int,
+    vote: str,
+    reason: str | None = None,
+) -> bool:
+    """
+    Record 'up' or 'down' (plus a reason for 'down') on one assistant answer.
+    Voting again overwrites. Returns False if that answer doesn't belong to this analysis.
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE chat_messages
+                SET    vote = %s, vote_reason = %s
+                WHERE  id = %s AND analysis_id = %s AND role = 'assistant'
+                """,
+                (vote, reason if vote == "down" else None, message_id, analysis_id),
+            )
+            return cur.rowcount > 0

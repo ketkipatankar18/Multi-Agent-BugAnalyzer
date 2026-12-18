@@ -1372,6 +1372,24 @@ interface Section {
   content     : string
 }
 
+// One follow-up message. Answers carry the vote the user gave (if any)
+interface ChatMsg {
+  id?         : number
+  role        : string
+  content     : string
+  vote       ?: "up" | "down" | null
+  vote_reason?: string | null
+  is_retry   ?: boolean
+}
+
+// Why a follow-up answer was marked 👎 (keys are checked by the server)
+const RETRY_REASONS = [
+  { key: "wrong_info", label: "Wrong or invented ticket info" },
+  { key: "off_topic",  label: "Didn't answer my question" },
+  { key: "incomplete", label: "Incomplete" },
+  { key: "other",      label: "Other" },
+]
+
 type StageStatus = "pending" | "running" | "done"
 interface StageState {
   status : StageStatus
@@ -1818,6 +1836,49 @@ function PriorityCard({ claimed, severity }: { claimed: string; severity: Severi
   )
 }
 
+// ── 👍/👎 under the latest follow-up answer ───────────────────────────────────
+function AnswerFeedback({ msg, error, onUp, onDown }: {
+  msg    : ChatMsg
+  error  : string
+  onUp   : () => void
+  onDown : (reasonKey: string) => void
+}) {
+  const [choosing, setChoosing] = useState(false)
+  return (
+    <div className="mt-3 pt-3 border-t border-gray-700/50">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs text-gray-500">Was this answer helpful?</span>
+        <button onClick={() => { setChoosing(false); onUp() }}
+          className={`text-sm px-2.5 py-0.5 rounded border transition-colors ${msg.vote === "up" ? "bg-green-900/40 border-green-700 text-green-400" : "border-gray-700 text-gray-500 hover:text-gray-300"}`}>
+          👍
+        </button>
+        <button onClick={() => setChoosing(true)}
+          className={`text-sm px-2.5 py-0.5 rounded border transition-colors ${msg.vote === "down" || choosing ? "bg-red-900/40 border-red-700 text-red-400" : "border-gray-700 text-gray-500 hover:text-gray-300"}`}>
+          👎
+        </button>
+        {msg.vote && !choosing && <span className="text-xs text-gray-500">Thanks for the feedback</span>}
+      </div>
+      {choosing && (
+        <div className="mt-2">
+          <p className="text-xs text-gray-400 mb-1.5">
+            {msg.is_retry ? "What went wrong?" : "What went wrong? I'll try again."}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {RETRY_REASONS.map(r => (
+              <button key={r.key} onClick={() => { setChoosing(false); onDown(r.key) }}
+                className="text-xs px-2.5 py-1 rounded-full border border-gray-600 text-gray-300 hover:bg-gray-700 transition-colors">
+                {r.label}
+              </button>
+            ))}
+            <button onClick={() => setChoosing(false)} className="text-xs text-gray-500 hover:text-gray-300">Cancel</button>
+          </div>
+        </div>
+      )}
+      {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
+    </div>
+  )
+}
+
 // ── Main page ─────────────────────────────────────────────────────────────────
 export default function Results() {
   // Final result
@@ -1844,7 +1905,8 @@ export default function Results() {
   // Page state
   const [loading, setLoading]               = useState(true)
   const [error, setError]                   = useState("")
-  const [messages, setMessages]             = useState<{ role: string; content: string }[]>([])
+  const [messages, setMessages]             = useState<ChatMsg[]>([])
+  const [voteError, setVoteError]           = useState("")
   const [followUp, setFollowUp]             = useState("")
   const [chatLoading, setChatLoading]       = useState(false)
   const [showTickets, setShowTickets]       = useState(false)
@@ -2065,33 +2127,82 @@ export default function Results() {
   useEffect(() => { if (!loading) window.scrollTo(0, 0) }, [loading])   // and again when the result replaces the progress view
 
   // ── Follow-up chat ────────────────────────────────────────────────────────
-  const handleFollowUp = async () => {
-    if (!followUp.trim() || chatLoading) return
+  // One chat request: a new question, or a second attempt at the latest answer after a 👎
+  const askChat = async (
+    payload     : { message?: string; retry_of?: number; reason?: string },
+    shownText   : string,
+    baseMessages: ChatMsg[],
+  ) => {
     chatTouched.current = true
+    setVoteError("")
     setChatLoading(true)
-    const userMsg     = { role: "user", content: followUp }
-    const newMessages = [...messages, userMsg]
-    setMessages(newMessages)
-    setFollowUp("")
+    const withUser: ChatMsg[] = [...baseMessages, { role: "user", content: shownText }]
+    setMessages(withUser)
 
     try {
-      // const res  = await fetch(`${API_URL}/chat`, {
       const res = await fetch(`${API_URL}/chat/${requestId}`, {
         method : "POST",
         headers: { "Content-Type": "application/json" },
-        credentials: "include", 
-        body   : JSON.stringify({ message: userMsg.content }),
+        credentials: "include",
+        body   : JSON.stringify(payload),
       })
-      const data  = await res.json().catch(() => ({}))
-      const reply = res.ok
-        ? (data.reply ?? "No reply received.")
-        : (typeof data.detail === "string" ? data.detail : "Sorry, the follow-up failed. Please try again.")
-      setMessages([...newMessages, { role: "assistant", content: reply }])
+      const data = await res.json().catch(() => ({}))
+      if (res.ok) {
+        setMessages([
+          ...baseMessages,
+          { id: data.user_message_id ?? undefined, role: "user", content: shownText },
+          { id: data.message_id ?? undefined, role: "assistant",
+            content: data.reply ?? "No reply received.", is_retry: !!data.is_retry },
+        ])
+      } else {
+        const detail = typeof data.detail === "string" ? data.detail : "Sorry, the follow-up failed. Please try again."
+        setMessages([...withUser, { role: "assistant", content: detail }])
+      }
     } catch (err) {
       console.error("[chat] failed:", err)
-      setMessages([...newMessages, { role: "assistant", content: "Sorry, the follow-up failed. Please try again." }])
+      setMessages([...withUser, { role: "assistant", content: "Sorry, the follow-up failed. Please try again." }])
     } finally {
       setChatLoading(false)
+    }
+  }
+
+  const handleFollowUp = async () => {
+    if (!followUp.trim() || chatLoading) return
+    const text = followUp
+    setFollowUp("")
+    await askChat({ message: text }, text, messages)
+  }
+
+  const setVote = (id: number, vote: "up" | "down" | null, reason: string | null) =>
+    setMessages(prev => prev.map(m => (m.id === id ? { ...m, vote, vote_reason: reason } : m)))
+
+  // 👍/👎 on a follow-up answer. A 👎 on a first answer also asks for a second attempt
+  // (the server records that 👎 itself); a 👎 on a second attempt is only recorded.
+  const voteOnAnswer = async (msg: ChatMsg, vote: "up" | "down", reason?: string) => {
+    if (msg.id === undefined || chatLoading) return
+    setVoteError("")
+
+    if (vote === "down" && reason && !msg.is_retry) {
+      const label = RETRY_REASONS.find(r => r.key === reason)?.label ?? reason
+      const base  = messages.map(m => (m.id === msg.id ? { ...m, vote: "down" as const, vote_reason: reason } : m))
+      await askChat({ retry_of: msg.id, reason }, `Try again (${label})`, base)
+      return
+    }
+
+    const before = { vote: msg.vote ?? null, reason: msg.vote_reason ?? null }
+    setVote(msg.id, vote, vote === "down" ? (reason ?? null) : null)
+    try {
+      const res = await fetch(`${API_URL}/chat/${requestId}/vote`, {
+        method : "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body   : JSON.stringify({ message_id: msg.id, vote, reason: vote === "down" ? reason : undefined }),
+      })
+      if (!res.ok) throw new Error(`status ${res.status}`)
+    } catch (err) {
+      console.error("[chat] vote failed:", err)
+      setVote(msg.id, before.vote, before.reason)
+      setVoteError("Couldn't save your feedback. Please try again.")
     }
   }
 
@@ -2245,6 +2356,11 @@ export default function Results() {
                 }`}>
                   <span className="text-xs text-gray-500 block mb-1">{m.role === "user" ? "You" : "BugAnalyzer"}</span>
                   {m.role === "assistant" ? <MD>{m.content}</MD> : <p className="text-gray-200">{m.content}</p>}
+                  {m.role === "assistant" && m.id !== undefined && i === messages.length - 1 && !chatLoading && (
+                    <AnswerFeedback key={m.id} msg={m} error={voteError}
+                      onUp={() => voteOnAnswer(m, "up")}
+                      onDown={(reason) => voteOnAnswer(m, "down", reason)} />
+                  )}
                 </div>
               ))}
               {chatLoading && (

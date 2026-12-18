@@ -769,6 +769,16 @@ def escalation_agent(state: dict) -> dict:
     description = state.get("issue_description", "")
     bug_title   = state.get("bug_title", "Unknown bug")
     priority    = state.get("user_priority", "Major")
+
+    # The Jira ticket gets the priority BugAnalyzer assessed (the one the Priority Assessment
+    # card shows), not the one the reporter typed. Fall back to the reporter's only when the
+    # severity agent gave no usable assessment (e.g. it failed and returned its default).
+    _valid_priorities = {"blocker", "critical", "major", "minor", "trivial"}
+    assessed_priority = severity.get("recommended_priority")
+    if str(assessed_priority or "").strip().lower() in _valid_priorities:
+        jira_priority, priority_source = str(assessed_priority).strip(), "assessed"
+    else:
+        jira_priority, priority_source = priority, "reporter"
  
     escalate_reasons = []
  
@@ -860,17 +870,24 @@ def escalation_agent(state: dict) -> dict:
         # Tool 4: Create Jira ticket
         jira_result = create_jira_ticket(
             summary     = f"[BugAnalyzer Escalation] {bug_title or description[:100]}",
+            # What a reviewer needs goes first: create_jira_ticket cuts the text at 2,000
+            # characters, so a long bug description or stack trace must not push it out.
             description = (
-                f"Bug Description:\n{description}\n\n"
-                f"Stack Trace:\n{state.get('stack_trace', 'Not provided')}\n\n"
-                f"Escalation Reasons: {', '.join(escalate_reasons)}\n"
+                (f"Priority: {jira_priority} (assessed by BugAnalyzer; reporter set {priority})\n"
+                 f"Why: {severity.get('reasoning') or 'n/a'}\n"
+                 if priority_source == "assessed" else
+                 f"Priority: {jira_priority} (as set by the reporter; no assessment available)\n")
+                + f"Escalation Reasons: {', '.join(escalate_reasons)}\n"
                 f"AI Confidence Score: {confidence:.2f}\n"
-                f"Severity Assessment: {severity.get('severity', 'Unknown')}"
+                f"Severity Assessment: {severity.get('severity', 'Unknown')}\n\n"
+                f"Bug Description:\n{description}\n\n"
+                f"Stack Trace:\n{state.get('stack_trace', 'Not provided')}"
             ),
-            priority   = priority,
+            priority   = jira_priority,
             issue_type = "Bug"
         )
-        log.info(f"[Escalation] Jira: {jira_result.get('status')} — {jira_result.get('ticket_key', '')}")
+        log.info(f"[Escalation] Jira: {jira_result.get('status')} — {jira_result.get('ticket_key', '')} "
+                 f"(priority {jira_priority}, {priority_source})")
  
     log.info(f"[Escalation] Done — escalate={should_escalate}, reasons={escalate_reasons}")
  
