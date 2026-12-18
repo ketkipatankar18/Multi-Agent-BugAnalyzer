@@ -272,8 +272,9 @@
 //   )
 // }
 
+// frontend/app/review/page.tsx
 "use client"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
@@ -350,6 +351,7 @@ export default function ReviewQueue() {
   const [notice, setNotice]           = useState("")
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const router = useRouter()
+  const deepLinkHandled = useRef(false)   // the Slack ?id= link is applied once, not on every 15s refresh
 
   // const canAct = mode === "full" && user?.role === "admin"
   const canAct = true
@@ -382,7 +384,8 @@ export default function ReviewQueue() {
 
         // Deep link from Slack: /review?id=<request_id>
         const id = new URLSearchParams(window.location.search).get("id")
-        if (id) {
+        if (id && !deepLinkHandled.current) {
+          deepLinkHandled.current = true
           const match = list.find(i => i.id === id)
           if (!match) {
             setNotice("That bug is no longer in the review queue.")

@@ -2224,8 +2224,9 @@ export default function Results() {
 
       <div className="max-w-3xl mx-auto px-6 py-10 space-y-6">
 
+      {/* Back to the search form with this search still filled in (the form's Clear button starts fresh) */}
       <button onClick={() => router.push("/")} className="text-xs text-gray-500 hover:text-gray-300 transition-colors">
-        ← New search
+        ← Edit search
       </button>
 
         {/* Bug header */}

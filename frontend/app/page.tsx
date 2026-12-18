@@ -37,6 +37,50 @@ export default function Home() {
   const [error, setError]               = useState("")
   const router = useRouter()
   const [aboutOpen, setAboutOpen] = useState(false)
+  const [restored, setRestored] = useState(false)   // true once the saved draft has been read
+
+  // Restore the last search, so coming back here never wipes what was typed.
+  // Read in an effect (not in useState) because sessionStorage doesn't exist during server render.
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem("form_draft")
+      if (raw) {
+        const d = JSON.parse(raw)
+        if (typeof d.title  === "string") setTitle(d.title)
+        if (typeof d.issue  === "string") setIssue(d.issue)
+        if (typeof d.stack  === "string") setStackTrace(d.stack)
+        if (typeof d.priority === "string" && ["Blocker", "Critical", "Major", "Minor", "Trivial"].includes(d.priority)) {
+          setPriority(d.priority)
+        }
+      }
+    } catch {}
+    setRestored(true)
+  }, [])
+
+  // Keep the draft up to date while typing, so it also survives a trip to another page.
+  useEffect(() => {
+    if (!restored) return   // don't overwrite the saved draft with the empty first render
+    try {
+      if (!title && !issue && !stackTrace && priority === "Major") {
+        sessionStorage.removeItem("form_draft")
+      } else {
+        sessionStorage.setItem("form_draft", JSON.stringify({ title, issue, stack: stackTrace, priority }))
+      }
+    } catch {}
+  }, [restored, title, issue, stackTrace, priority])
+
+  const hasContent = !!(title.trim() || issue.trim() || stackTrace.trim() || priority !== "Major")
+
+  // Empties the form only. It leaves the finished analysis's own data alone,
+  // so going back to those results still shows the right title and priority.
+  const clearForm = () => {
+    setTitle("")
+    setIssue("")
+    setStackTrace("")
+    setPriority("Major")
+    setError("")
+    try { sessionStorage.removeItem("form_draft") } catch {}
+  }
 
   const fillExample = (ex: typeof EXAMPLES[0]) => {
     setTitle(ex.title)
@@ -219,12 +263,23 @@ export default function Home() {
 
               <div className="flex-1 flex flex-col justify-end">
                 {error && <p className="text-red-400 text-xs mb-1.5">{error}</p>}
-                <button
-                  onClick={handleSubmit}
-                  className="w-full bg-blue-600 hover:bg-blue-500 text-white font-medium py-2.5 rounded-lg text-sm transition-colors"
-                >
-                  Run Analysis →
-                </button>
+                <div className="flex gap-2">
+                  {hasContent && (
+                    <button
+                      type="button"
+                      onClick={clearForm}
+                      className="shrink-0 px-4 py-2.5 rounded-lg text-sm text-gray-400 hover:text-white border border-gray-700 hover:border-gray-500 transition-colors"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    onClick={handleSubmit}
+                    className="flex-1 bg-blue-600 hover:bg-blue-500 text-white font-medium py-2.5 rounded-lg text-sm transition-colors"
+                  >
+                    Run Analysis →
+                  </button>
+                </div>
               </div>
             </div>
 

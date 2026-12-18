@@ -7,6 +7,21 @@ import { apiFetch, clearToken } from "@/lib/api"
 
 interface User { username: string; role: "admin" | "viewer" }
 
+// One tab in the header. The current page's tab is highlighted.
+function NavTab({ href, label, active }: { href: string; label: string; active: boolean }) {
+  return (
+    <Link
+      href={href}
+      aria-current={active ? "page" : undefined}
+      className={`rounded-md px-2.5 py-1 text-sm font-medium transition-colors ${
+        active ? "bg-gray-800 text-white" : "text-gray-400 hover:text-white hover:bg-gray-800/60"
+      }`}
+    >
+      {label}
+    </Link>
+  )
+}
+
 export default function NavBar() {
   const [user, setUser]   = useState<User | null>(null)
   const [ready, setReady] = useState(false)
@@ -14,10 +29,12 @@ export default function NavBar() {
   const pathname = usePathname()
 
   useEffect(() => {
+    let cancelled = false
     apiFetch("/auth/me")
       .then(r => r.ok ? r.json() : null)
-      .then(data => { setUser(data); setReady(true) })
-      .catch(() => setReady(true))
+      .then(data => { if (!cancelled) { setUser(data); setReady(true) } })
+      .catch(() => { if (!cancelled) setReady(true) })
+    return () => { cancelled = true }
   }, [pathname])
 
   const logout = async () => {
@@ -30,21 +47,23 @@ export default function NavBar() {
   // Don't render on login page or until we know auth state
   if (!ready || pathname === "/login") return null
 
-  // Not logged in — show subtle admin login link
-  // if (!user) return (
-  //   <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-950/90 backdrop-blur">
-  //     <div className="mx-auto flex h-12 max-w-5xl items-center px-4">
-  //       <div className="flex-1" />
-  //       <Link href="/login" className="text-xs text-gray-600 hover:text-gray-400 transition-colors">
-  //         Admin Login
-  //       </Link>
-  //     </div>
-  //   </header>
-  // )
+  // The Review queue link exists only for a confirmed admin: nothing is shown
+  // while the check is running, for guests, or for non-admin users.
+  const isAdmin = user?.role === "admin"
+
+  const tabs = (
+    <nav className="flex items-center gap-1" aria-label="Main">
+      <NavTab href="/" label="Search" active={pathname === "/"} />
+      {isAdmin && <NavTab href="/review" label="Review queue" active={pathname.startsWith("/review")} />}
+    </nav>
+  )
+
+  // Not logged in — title, Search, and a subtle admin login link
   if (!user) return (
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
-      <div className="mx-auto flex h-12 max-w-5xl items-center px-4">
-        <span className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</span>
+      <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
+        <Link href="/" className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</Link>
+        {tabs}
         <div className="flex-1" />
         <Link href="/login" className="text-sm font-medium text-gray-400 hover:text-white transition-colors">
           Admin Login
@@ -58,6 +77,7 @@ export default function NavBar() {
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
       <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
         <Link href="/" className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</Link>
+        {tabs}
         <div className="flex-1" />
         <div className="flex items-center gap-2">
           <span className="text-sm text-gray-400">{user.username}</span>
