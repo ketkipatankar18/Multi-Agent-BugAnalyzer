@@ -251,7 +251,7 @@ export default function Home() {
               <div className="w-44">
                 <label className="block text-sm font-medium text-gray-300 mb-1.5">Priority</label>
                 <select
-                  className="w-full bg-gray-950 border border-gray-700 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-blue-500 text-sm transition-colors"
+                  className="w-full h-[42px] bg-gray-950 border border-gray-700 rounded-lg px-3 text-white focus:outline-none focus:border-blue-500 text-sm transition-colors"
                   value={priority}
                   onChange={e => setPriority(e.target.value)}
                 >
@@ -268,16 +268,21 @@ export default function Home() {
                     <button
                       type="button"
                       onClick={clearForm}
-                      className="shrink-0 px-4 py-2.5 rounded-lg text-sm text-gray-400 hover:text-white border border-gray-700 hover:border-gray-500 transition-colors"
+                      className="shrink-0 h-[42px] px-4 rounded-lg text-sm text-gray-300 hover:text-white border border-gray-600 hover:border-gray-400 transition-colors"
                     >
                       Clear
                     </button>
                   )}
                   <button
                     onClick={handleSubmit}
-                    className="flex-1 bg-blue-600 hover:bg-blue-500 text-white font-medium py-2.5 rounded-lg text-sm transition-colors"
+                    className="flex-1 h-[42px] flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg text-sm transition-colors"
                   >
-                    Run Analysis →
+                    <span>Run Analysis</span>
+                    {/* An icon, not the "→" text character, which sits below the text baseline in some fonts */}
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                         strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M3 8h10M9 4l4 4-4 4" />
+                    </svg>
                   </button>
                 </div>
               </div>

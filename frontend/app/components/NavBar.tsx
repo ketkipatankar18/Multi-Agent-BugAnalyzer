@@ -22,6 +22,17 @@ function NavTab({ href, label, active }: { href: string; label: string; active: 
   )
 }
 
+// Logo + name; links home. The logo file is frontend/public/logo.png
+function Brand() {
+  return (
+    <Link href="/" className="flex items-center gap-2 text-lg font-bold text-white tracking-tight" aria-label="BugAnalyzer home">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src="/logo.png" alt="" width={28} height={28} className="h-7 w-7" />
+      <span>BugAnalyzer</span>
+    </Link>
+  )
+}
+
 export default function NavBar() {
   const [user, setUser]   = useState<User | null>(null)
   const [ready, setReady] = useState(false)
@@ -62,7 +73,7 @@ export default function NavBar() {
   if (!user) return (
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
       <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
-        <Link href="/" className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</Link>
+        <Brand />
         {tabs}
         <div className="flex-1" />
         <Link href="/login" className="text-sm font-medium text-gray-400 hover:text-white transition-colors">
@@ -76,7 +87,7 @@ export default function NavBar() {
   return (
     <header className="sticky top-0 z-50 border-b border-gray-800 bg-gray-900 backdrop-blur">
       <div className="mx-auto flex h-12 max-w-5xl items-center gap-4 px-4">
-        <Link href="/" className="text-lg font-bold text-white tracking-tight">🐛 BugAnalyzer</Link>
+        <Brand />
         {tabs}
         <div className="flex-1" />
         <div className="flex items-center gap-2">
