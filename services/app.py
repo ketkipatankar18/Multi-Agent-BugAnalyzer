@@ -1612,7 +1612,8 @@ from auth import (
     verify_password,
 )
 from graph import build_graph
-from agents import _excerpt, dispatch_escalation
+from agents import _excerpt, dispatch_escalation, draft_response_agent
+from mcp_tools import notify_reviewer, add_jira_comment, add_jira_labels, transition_jira_issue
 
 # Optional Kafka producer — imported lazily so the app starts without Kafka
 try:
@@ -1648,6 +1649,12 @@ FRONTEND_ORIGINS = [
 # Identical bug submitted again → reuse the first analysis instead of running it again.
 # Bump PIPELINE_VERSION after changing prompts or models, so older results are not reused.
 PIPELINE_VERSION = os.getenv("PIPELINE_VERSION", "1")
+
+# ── Review loop ───────────────────────────────────────────────────────────────
+MAX_REVISIONS            = int(os.getenv("MAX_REVISIONS", "2"))      # AI rewrites allowed per bug
+MIN_REJECT_NOTE          = 10                                         # a rejection must say why
+JIRA_TRANSITION_APPROVED = os.getenv("JIRA_TRANSITION_APPROVED", "In Progress")
+JIRA_TRANSITION_HANDOFF  = os.getenv("JIRA_TRANSITION_HANDOFF", "")  # e.g. "On Hold"; empty = comment + label only
 # Reuse is per browser by default, so one visitor never sees another visitor's follow-up chat.
 # Set DEDUPE_ACROSS_VISITORS=true to share one analysis between everyone who submits the same bug.
 DEDUPE_ACROSS_VISITORS = os.getenv("DEDUPE_ACROSS_VISITORS", "false").lower() == "true"
@@ -1703,6 +1710,12 @@ async def lifespan(app: FastAPI):
     # 1. PostgreSQL
     db.init_db()
     logger.info("PostgreSQL ready")
+    try:
+        stale = db.fail_stale_revisions()      # a revision that was running when the server stopped never finished
+        if stale:
+            logger.warning("[Review] %d interrupted revision(s) handed back to the reviewer", len(stale))
+    except Exception:
+        logger.warning("[Review] Could not check for interrupted revisions", exc_info=True)
 
     # 2. Redis
     jobs._r()
@@ -1962,6 +1975,8 @@ class VoteRequest(BaseModel):
 class ReviewUpdateRequest(BaseModel):
     status: str = Field(..., pattern="^(approved|rejected)$")
     reviewer_note: Optional[str] = ""
+    # Only for a rejection: "retry" = the AI drafts a revised answer from the note, "handoff" = the reviewer takes over
+    next_step: Optional[str] = Field(None, pattern="^(retry|handoff)$")
 
 
 class LoginRequest(BaseModel):
@@ -2548,8 +2563,120 @@ async def get_review_queue(
         "items": items,
         "count": len(items),
         "mode": "full",
+        "max_revisions": MAX_REVISIONS,
         "user": {"username": user["username"], "role": user["role"]},
     }
+
+
+def _review_url(item_id: str) -> str:
+    return f"{os.getenv('REVIEW_URL', 'http://localhost:3000/review')}?id={item_id}"
+
+
+def _jira_sync(key: Optional[str], comment: str, labels=(), transition: str = "") -> None:
+    """
+    Record a review decision on the bug's Jira ticket: always a comment (so the history is kept),
+    then labels, then a status change if the project's workflow has that step. Best effort: a Jira
+    problem must never undo or block the review decision itself.
+    """
+    if not key:
+        return
+    try:
+        add_jira_comment(key, comment)
+        if labels:
+            add_jira_labels(key, list(labels))
+        if transition:
+            transition_jira_issue(key, transition)
+    except Exception:
+        logger.warning("[Review] Jira update failed (non-fatal)", exc_info=True)
+
+
+def _run_revision(analysis_id: str, jira_key: Optional[str]) -> None:
+    """The reviewer rejected the answer and asked the AI to try again: redo ONLY the draft step."""
+    def loads(x, default):
+        try:
+            v = json.loads(x or "")
+            return v if v is not None else default
+        except Exception:
+            return default
+    try:
+        row = db.get_analysis(analysis_id)
+        if not row:
+            raise RuntimeError("analysis not found")
+        events   = db.list_review_events([analysis_id]).get(analysis_id, [])
+        feedback = [e["note"] for e in events if e["action"] == "rejected" and e["note"]]
+        severity = loads(row.get("severity_assessment"), {})
+        try:
+            asked = [m["content"] for m in db.list_chat_messages(analysis_id, limit=100) if m.get("role") == "user"][-5:]
+        except Exception:
+            asked = []                                  # the follow-up chat is only extra context
+        out = draft_response_agent({
+            "request_id":          "",            # no live stream: the page picks the new answer up by polling
+            "bug_title":           row.get("bug_title") or "",
+            "issue_description":   row.get("issue_description") or "",
+            "stack_trace":         row.get("stack_trace") or "Not provided",
+            "user_priority":       row.get("user_priority"),
+            "classification":      {"category": row.get("category"), "component": row.get("component")},
+            "severity_assessment": severity,
+            "evidence":            loads(row.get("evidence"), []),
+            "previous_draft":      row.get("draft_response") or "",
+            "reviewer_feedback":   feedback,
+            "reporter_followups":  asked,
+            "agent_status": {}, "mcp_tool_calls": [], "mcp_tool_inputs": [],
+        })
+        text = (out.get("draft_response") or "").strip()
+        conf = float(out.get("confidence_score") or 0)
+        if len(text) < 50 or text.startswith("Unable to generate analysis") or conf <= 0:
+            raise RuntimeError("the model did not return a usable answer")
+        new_rev = db.finish_revision(analysis_id, text, conf, out.get("evidence") or [])
+        if new_rev is None:
+            raise RuntimeError("analysis disappeared")
+        url = _review_url(analysis_id)
+        _jira_sync(jira_key, f"(on) *Revised answer ready for review* (round {new_rev + 1}, "
+                             f"model confidence {conf:.0%}).\nReview it here: {url}")
+        try:
+            notify_reviewer(
+                bug_summary=f"[Revised answer, round {new_rev + 1}] {row.get('bug_title') or 'Untitled bug'}",
+                severity=severity.get("severity") or row.get("severity") or "Unknown",
+                escalation_reasons=["revised_after_rejection"],
+                review_url=url,
+            )
+        except Exception:
+            logger.warning("[Review] Slack ping for the revised answer failed (non-fatal)", exc_info=True)
+        logger.info("[Review] Revision %d of %s ready (confidence %.2f)", new_rev, analysis_id[:8], conf)
+    except Exception as exc:
+        logger.exception("[Review] Revision of %s failed", analysis_id[:8])
+        try:
+            db.fail_revision(analysis_id, str(exc)[:300])
+        except Exception:
+            logger.warning("[Review] Could not mark the revision as failed", exc_info=True)
+        _jira_sync(jira_key,
+                   "(!) *The AI could not produce a revised answer.* No further AI action; the reviewer will follow up directly.",
+                   ["needs-human-followup"], JIRA_TRANSITION_HANDOFF)
+
+
+def _after_review(info: dict, note: str, reviewer: Optional[str]) -> None:
+    """Everything that follows a review decision. Runs in the background; the decision is already saved."""
+    key  = info.get("jira_key")
+    who  = reviewer or "a reviewer"
+    rnd  = (info.get("revision") or 0) + 1          # which round of the answer was just judged
+    if info["status"] == "approved":
+        _jira_sync(key,
+                   f"(/) *AI answer approved by {who}* (round {rnd}).\n"
+                   f"*Reviewer's note:* {note or 'none'}\n\n"
+                   f"The reporter has been told this answer is approved; implementation can proceed.",
+                   ["ai-answer-approved"], JIRA_TRANSITION_APPROVED)
+        return
+    if info.get("next_step") == "retry":
+        _jira_sync(key,
+                   f"(x) *AI answer rejected by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
+                   f"The AI is drafting a revised answer from this feedback; it will be posted here when it is ready for review.",
+                   ["ai-answer-rejected"])
+        _run_revision(info["id"], key)
+    else:
+        _jira_sync(key,
+                   f"(x) *AI answer rejected by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
+                   f"No further AI action. The reviewer will follow up directly.",
+                   ["ai-answer-rejected", "needs-human-followup"], JIRA_TRANSITION_HANDOFF)
 
 
 @app.patch("/review-queue/{item_id}", tags=["review"])
@@ -2558,15 +2685,41 @@ async def update_review_item(
     body: ReviewUpdateRequest,
     user: dict = Depends(require_role("admin")),
 ):
-    ok = db.update_review(
+    note = (body.reviewer_note or "").strip()[:2000]
+    if body.status == "rejected" and len(note) < MIN_REJECT_NOTE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Please explain why you are rejecting this answer (at least {MIN_REJECT_NOTE} characters).",
+        )
+    reviewer = user.get("username")
+    info = db.update_review(
         item_id=item_id,
         status=body.status,
-        reviewer_note=body.reviewer_note or "",
-        reviewed_by=user.get("username"),   # fixed: was user.get("sub")
+        reviewer_note=note,
+        reviewed_by=reviewer,
+        next_step=body.next_step,
+        max_revisions=MAX_REVISIONS,
     )
-    if not ok:
+    if info is None:
         raise HTTPException(status_code=404, detail="Review item not found")
-    return {"item_id": item_id, "status": body.status}
+    if info.get("conflict"):
+        raise HTTPException(status_code=409, detail="This item has already been reviewed.")
+
+    try:
+        _executor.submit(_after_review, info, note, reviewer)
+    except Exception:
+        logger.warning("[Review] Could not start the follow-up work", exc_info=True)
+
+    downgraded = body.status == "rejected" and body.next_step == "retry" and info["next_step"] == "handoff"
+    return {
+        "item_id": item_id,
+        "status": body.status,
+        "next_step": info["next_step"],
+        "revision": info["revision"],
+        "downgraded": downgraded,
+        "message": ("The revision limit was reached, so the AI will not retry. This item is now yours to follow up."
+                    if downgraded else ""),
+    }
 
 
 # ── Admin — user management ───────────────────────────────────────────────────

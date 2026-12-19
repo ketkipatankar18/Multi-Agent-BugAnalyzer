@@ -803,6 +803,100 @@ def create_jira_ticket(
         return {"status": "error", "reason": str(e)}
 
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Jira: follow-ups on an existing ticket (review decisions)
+# One ticket per bug. Every reviewer decision is a COMMENT on it (the history is never overwritten);
+# the status is moved only through transitions the project's workflow actually offers.
+# ══════════════════════════════════════════════════════════════════════════════
+
+_JIRA_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
+
+
+def _jira_call(method: str, path: str, name: str, **kwargs):
+    """Shared Jira request. Returns (response, None) on success or (None, {status, reason})."""
+    if not _flag("JIRA_ENABLED"):
+        return None, {"status": "skipped", "reason": "JIRA_ENABLED=false"}
+    if jira_breaker.is_open():
+        return None, {"status": "skipped", "reason": "circuit_open — Jira unavailable"}
+    base_url = os.environ.get("JIRA_BASE_URL")
+    email    = os.environ.get("JIRA_EMAIL")
+    token    = os.environ.get("JIRA_API_TOKEN")
+    if not all([base_url, email, token]):
+        return None, {"status": "error", "reason": "Jira credentials not fully configured"}
+    headers = {"Authorization": f"Basic {b64encode(f'{email}:{token}'.encode()).decode()}",
+               "Content-Type": "application/json"}
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.request(method, f"{base_url}{path}", headers=headers, **kwargs)
+            resp.raise_for_status()
+        jira_breaker.record_success()
+        return resp, None
+    except Exception as e:
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status is None or status >= 500 or status == 429:
+            jira_breaker.record_failure()
+        body = getattr(getattr(e, "response", None), "text", "")
+        log.warning(f"[MCP:{name}] Failed — {e} {body[:300]}")
+        return None, {"status": "error", "reason": str(e)}
+
+
+def add_jira_comment(ticket_key: str, text: str) -> dict:
+    """Add a comment to an existing ticket."""
+    if not ticket_key or not _JIRA_KEY_RE.match(ticket_key):
+        return {"status": "skipped", "reason": "no valid Jira ticket"}
+    resp, err = _jira_call("POST", f"/rest/api/2/issue/{ticket_key}/comment", "add_jira_comment",
+                           json={"body": text[:30000]})
+    if err:
+        return err
+    log.info(f"[MCP:add_jira_comment] Commented on {ticket_key}")
+    return {"status": "added", "ticket_key": ticket_key}
+
+
+def add_jira_labels(ticket_key: str, labels: list) -> dict:
+    """Add labels to an existing ticket (existing labels are kept)."""
+    if not ticket_key or not _JIRA_KEY_RE.match(ticket_key):
+        return {"status": "skipped", "reason": "no valid Jira ticket"}
+    clean = [re.sub(r"[^A-Za-z0-9_.-]", "-", l) for l in labels if l]
+    if not clean:
+        return {"status": "skipped", "reason": "no labels"}
+    resp, err = _jira_call("PUT", f"/rest/api/2/issue/{ticket_key}", "add_jira_labels",
+                           json={"update": {"labels": [{"add": l} for l in clean]}})
+    if err:
+        return err
+    return {"status": "labelled", "ticket_key": ticket_key, "labels": clean}
+
+
+def transition_jira_issue(ticket_key: str, target: str) -> dict:
+    """
+    Move a ticket to a status by NAME (e.g. "In Progress"). Jira only allows the transitions its
+    workflow defines, so we look at what is available and match by transition name or target status,
+    case-insensitively. If the workflow has no such step the ticket is left as it is.
+    """
+    if not ticket_key or not _JIRA_KEY_RE.match(ticket_key):
+        return {"status": "skipped", "reason": "no valid Jira ticket"}
+    wanted = (target or "").strip().lower()
+    if not wanted:
+        return {"status": "skipped", "reason": "no target status configured"}
+    resp, err = _jira_call("GET", f"/rest/api/2/issue/{ticket_key}/transitions", "transition_jira_issue")
+    if err:
+        return err
+    available = resp.json().get("transitions", [])
+    match = next((t for t in available
+                  if str(t.get("name", "")).lower() == wanted
+                  or str((t.get("to") or {}).get("name", "")).lower() == wanted), None)
+    if match is None:
+        names = ", ".join(str(t.get("name")) for t in available) or "none"
+        log.info(f"[MCP:transition_jira_issue] {ticket_key}: no '{target}' step in this workflow (available: {names})")
+        return {"status": "skipped", "reason": f"no '{target}' transition available (available: {names})"}
+    _, err = _jira_call("POST", f"/rest/api/2/issue/{ticket_key}/transitions", "transition_jira_issue",
+                        json={"transition": {"id": match["id"]}})
+    if err:
+        return err
+    log.info(f"[MCP:transition_jira_issue] {ticket_key} -> {match.get('name')}")
+    return {"status": "transitioned", "ticket_key": ticket_key, "to": (match.get("to") or {}).get("name") or match.get("name")}
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # CLAUDE TOOL SCHEMAS
 # These are passed to client.messages.create(tools=CLAUDE_TOOLS)

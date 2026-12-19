@@ -1770,7 +1770,7 @@ function FeedbackBar({ bugTitle, solution, analysisId }: { bugTitle: string; sol
 }
 
 // ── Review status for escalated analyses ──────────────────────────────────────
-function ReviewStatusPill({ status }: { status: string | null }) {
+function ReviewStatusPill({ status, revision }: { status: string | null; revision: number }) {
   if (status === "checking") return (
     <span className="shrink-0 text-xs bg-gray-800 border border-gray-700 text-gray-400 px-3 py-1.5 rounded-lg">
       Checking review status…
@@ -1778,17 +1778,22 @@ function ReviewStatusPill({ status }: { status: string | null }) {
   )
   if (status === "approved") return (
     <span className="shrink-0 text-xs bg-green-900/40 border border-green-700 text-green-400 px-3 py-1.5 rounded-lg">
-      ✓ Approved by reviewer
+      ✓ Approved by a human reviewer
+    </span>
+  )
+  if (status === "revising") return (
+    <span className="shrink-0 text-xs bg-blue-900/40 border border-blue-700 text-blue-300 px-3 py-1.5 rounded-lg animate-pulse">
+      ↻ Reviewer sent it back — AI is rewriting
     </span>
   )
   if (status === "rejected") return (
     <span className="shrink-0 text-xs bg-red-900/40 border border-red-700 text-red-400 px-3 py-1.5 rounded-lg">
-      ✗ Reviewer: needs rework
+      ✗ Not approved — reviewer will follow up
     </span>
   )
   return (
     <span className="shrink-0 text-xs bg-orange-900/40 border border-orange-700 text-orange-400 px-3 py-1.5 rounded-lg animate-pulse">
-      ⏳ Awaiting human review
+      {revision > 0 ? "⏳ Revised answer awaiting review" : "⏳ Awaiting human review"}
     </span>
   )
 }
@@ -1912,6 +1917,8 @@ export default function Results() {
   const [requestId, setRequestId]           = useState("")
   const [reviewStatus, setReviewStatus]     = useState<string | null>(null)
   const [reviewNote, setReviewNote]         = useState("")
+  const [reviewRevision, setReviewRevision]  = useState(0)   // 0 = the AI's first answer; 1+ = rewritten after a reviewer's feedback
+  const revisionRef = useRef(0)
 
   // Live progress
   const [jobId, setJobId]                   = useState("")
@@ -1932,6 +1939,26 @@ export default function Results() {
   const router     = useRouter()
   const hasStarted = useRef(false)   // guards against React Strict Mode's double effect run
   const chatEndRef = useRef<HTMLDivElement>(null)
+
+  // One place that turns the server's review status into page state. If a reviewer sent the answer
+  // back and the AI wrote a new one, the new answer replaces the old one on this page.
+  const applyReviewStatus = (data: any) => {
+    const rs = data?.review_status
+    let next = "pending"
+    if (rs === "approved") next = "approved"
+    else if (rs === "rejected") next = data.revising ? "revising" : "rejected"
+    setReviewStatus(next)
+    setReviewNote(next !== "pending" && typeof data.reviewer_note === "string" ? data.reviewer_note : "")
+    const rev = typeof data?.revision === "number" ? data.revision : 0
+    if (rev > revisionRef.current && typeof data.draft_response === "string" && data.draft_response) {
+      setSolution(data.draft_response)
+      setSections(parseSections(data.draft_response))
+      if (Array.isArray(data.evidence)) setTickets(data.evidence)
+      if (typeof data.confidence === "number") setConfidence(data.confidence)
+    }
+    revisionRef.current = rev
+    setReviewRevision(rev)
+  }
   const chatTouched = useRef(false)   // true once the user has asked something in this visit
 
   // ── 1. Start a new job — or resume the existing one after a page refresh ──
@@ -2026,12 +2053,7 @@ export default function Results() {
         const res = await fetch(`${API_URL}/analyses/${id}`)
         if (!res.ok) throw new Error(`status ${res.status}`)
         const data = await res.json()
-        if (data.review_status === "approved" || data.review_status === "rejected") {
-          setReviewStatus(data.review_status)
-          setReviewNote(typeof data.reviewer_note === "string" ? data.reviewer_note : "")
-        } else {
-          setReviewStatus("pending")   // not reviewed yet: the 15s poll takes over
-        }
+        applyReviewStatus(data)   // pending / revising keep polling; approved / rejected are final
       } catch {
         setReviewStatus("pending")
       }
@@ -2104,19 +2126,16 @@ export default function Results() {
 
   // ── 3. Poll review status while an escalated analysis is pending ──────────
   useEffect(() => {
-    if (!requestId || reviewStatus !== "pending") return
+    if (!requestId || (reviewStatus !== "pending" && reviewStatus !== "revising")) return
     const timer = setInterval(async () => {
       try {
         // const res = await fetch(`${API_URL}/analysis/${requestId}/status`)
         const res = await fetch(`${API_URL}/analyses/${requestId}`)
         if (!res.ok) return
         const data = await res.json()
-        if (data.review_status && data.review_status !== "pending") {
-          setReviewStatus(data.review_status)
-          setReviewNote(typeof data.reviewer_note === "string" ? data.reviewer_note : "")
-        }
+        if (data.review_status) applyReviewStatus(data)
       } catch {}
-    }, 15000)
+    }, reviewStatus === "revising" ? 5000 : 15000)
     return () => clearInterval(timer)
   }, [requestId, reviewStatus])
 
@@ -2278,13 +2297,31 @@ export default function Results() {
                   <p className="text-xs text-orange-300/60 mt-0.5">{severity.reasoning}</p>
                 )}
               </div>
-              <ReviewStatusPill status={reviewStatus} />
+              <ReviewStatusPill status={reviewStatus} revision={reviewRevision} />
             </div>
-            {reviewNote.trim() && (reviewStatus === "approved" || reviewStatus === "rejected") && (
+            {reviewNote.trim() && (reviewStatus === "approved" || reviewStatus === "rejected" || reviewStatus === "revising") && (
               <div className="mt-3 pt-3 border-t border-orange-800/40">
-                <p className="text-xs text-orange-300/70 mb-1">Reviewer's note</p>
+                <p className="text-xs text-orange-300/70 mb-1">
+                  {reviewStatus === "approved" ? "Reviewer's note" : "Why the reviewer did not approve this answer"}
+                </p>
                 <p className="text-sm text-gray-200 whitespace-pre-wrap">{reviewNote}</p>
               </div>
+            )}
+            {reviewStatus === "revising" && (
+              <p className="mt-3 text-xs text-blue-300/80">
+                The AI is rewriting the answer using this feedback. The answer below is the version that was not approved;
+                this page updates by itself when the new one is ready.
+              </p>
+            )}
+            {reviewStatus === "rejected" && (
+              <p className="mt-3 text-xs text-red-300/80">
+                A human reviewer will follow up with you directly. The answer below was not approved, so treat it as unverified.
+              </p>
+            )}
+            {reviewStatus === "pending" && reviewRevision > 0 && (
+              <p className="mt-3 text-xs text-orange-300/70">
+                This answer was rewritten after the reviewer&apos;s feedback (round {reviewRevision + 1}). It has not been approved yet.
+              </p>
             )}
           </div>
         )}

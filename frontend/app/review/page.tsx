@@ -294,7 +294,23 @@ interface ReviewItem {
   reviewer_note    ?: string
   reviewed_by      ?: string | null
   reviewed_at      ?: string | null
+  jira_key         ?: string | null
+  jira_url         ?: string | null
+  revision         ?: number                    // 0 = the AI's first answer; 1+ = rewritten after feedback
+  next_step        ?: "retry" | "handoff" | null
+  revising         ?: boolean                   // the AI is rewriting the answer right now
+  history          ?: ReviewEvent[]
 }
+
+interface ReviewEvent {
+  round     : number
+  action    : string
+  note      : string
+  actor     : string | null
+  created_at: string
+}
+
+const MIN_REJECT_NOTE = 10   // keep in step with MIN_REJECT_NOTE in app.py
 
 // interface SessionUser {
 //   username: string
@@ -338,12 +354,62 @@ function MD({ children }: { children: string }) {
   )
 }
 
+function safeHref(url?: string | null): string | null {
+  return url && /^https?:\/\//i.test(url) ? url : null
+}
+
+function JiraLink({ item }: { item: ReviewItem }) {
+  const href = safeHref(item.jira_url)
+  if (!item.jira_key) return null
+  return href ? (
+    <a href={href} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}
+       className="text-xs font-medium px-2 py-0.5 rounded border bg-blue-900/30 text-blue-300 border-blue-800 hover:bg-blue-900/50">
+      Jira {item.jira_key} ↗
+    </a>
+  ) : (
+    <span className="text-xs font-medium px-2 py-0.5 rounded border bg-gray-800 text-gray-400 border-gray-700">Jira {item.jira_key}</span>
+  )
+}
+
+function History({ events }: { events: ReviewEvent[] }) {
+  if (!events.length) return null
+  const label = (a: string) =>
+    a === "approved" ? "Approved" :
+    a === "rejected" ? "Rejected" :
+    a === "revised"  ? "AI wrote a revised answer" :
+    a === "revision_failed" ? "AI could not revise the answer" : a
+  const tone = (a: string) =>
+    a === "approved" ? "text-green-400" : a === "rejected" ? "text-red-400" :
+    a === "revision_failed" ? "text-orange-400" : "text-blue-300"
+  return (
+    <div>
+      <p className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-2">Decision history</p>
+      <ol className="space-y-2">
+        {events.map((e, idx) => (
+          <li key={idx} className="text-sm bg-gray-800/40 rounded-lg px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+              <span className="text-gray-500">Round {e.round + 1}</span>
+              <span className={`font-medium ${tone(e.action)}`}>{label(e.action)}</span>
+              {e.actor && <span className="text-gray-600">by {e.actor}</span>}
+              <span className="text-gray-600">{new Date(e.created_at).toLocaleString()}</span>
+            </div>
+            {e.note && <p className="text-gray-300 mt-1 whitespace-pre-wrap">{e.note}</p>}
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}
+
 export default function ReviewQueue() {
   const [items, setItems]           = useState<ReviewItem[]>([])
   const [mode, setMode]             = useState<"full" | "demo">("full")
   // const [user, setUser]             = useState<SessionUser | null>(null)
   const [selected, setSelected]     = useState<ReviewItem | null>(null)
   const [reviewNote, setReviewNote] = useState("")
+  const [maxRevisions, setMaxRevisions] = useState(2)
+  const [noteMissing, setNoteMissing] = useState(false)      // a rejection was tried without a proper reason
+  const noteRef = useRef<HTMLTextAreaElement>(null)
   const [loading, setLoading]       = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError]           = useState("")
@@ -380,6 +446,7 @@ export default function ReviewQueue() {
         const list: ReviewItem[] = data.items ?? []
         setItems(list)
         setMode(data.mode ?? "full")
+        if (typeof data.max_revisions === "number") setMaxRevisions(data.max_revisions)
         // setUser(data.user ?? null)
 
         // Deep link from Slack: /review?id=<request_id>
@@ -416,28 +483,46 @@ export default function ReviewQueue() {
   }, [])
 
   // ── Approve / reject ────────────────────────────────────────────────────────
-  const handleDecision = async (id: string, status: "approved" | "rejected") => {
+  const handleDecision = async (id: string, status: "approved" | "rejected", nextStep?: "retry" | "handoff") => {
+    const note = reviewNote.trim()
+    // A rejection must say why: the reporter sees it and it goes on the Jira ticket
+    if (status === "rejected" && note.length < MIN_REJECT_NOTE) {
+      setNoteMissing(true)
+      noteRef.current?.focus()
+      setError(`Please explain why you are rejecting this answer (at least ${MIN_REJECT_NOTE} characters). The reporter and the Jira ticket will see it.`)
+      return
+    }
     setSubmitting(true)
     setError("")
     try {
       const res = await apiFetch(`/review-queue/${id}`, {
         method : "PATCH",
         headers: { "Content-Type": "application/json" },
-        body   : JSON.stringify({ status, reviewer_note: reviewNote }),
+        body   : JSON.stringify({ status, reviewer_note: note, ...(status === "rejected" ? { next_step: nextStep ?? "handoff" } : {}) }),
       })
       if (res.status === 401) { goToLogin(); return }
       if (res.status === 403) { setError("Only admins can approve or reject."); return }
-      if (!res.ok)            { setError("Could not save the decision. Please try again."); return }
+      if (!res.ok) {
+        let detail = ""
+        try { const d = await res.json(); if (typeof d?.detail === "string") detail = d.detail } catch {}
+        setError(detail || "Could not save the decision. Please try again.")
+        return
+      }
+      let result: { next_step?: "retry" | "handoff" | null; message?: string } = {}
+      try { result = await res.json() } catch {}
+      const effective = result.next_step ?? (status === "rejected" ? (nextStep ?? "handoff") : null)
 
       // Update the screen only after the server confirmed the save
       setItems(prev => prev.map(i =>
         i.id === id
-          // ? { ...i, status, reviewer_note: reviewNote, reviewed_by: user?.username ?? null }
-          ? { ...i, status, reviewer_note: reviewNote, reviewed_by: null }
+          ? { ...i, status, reviewer_note: note, reviewed_by: null, next_step: effective,
+              revising: status === "rejected" && effective === "retry" }
           : i
       ))
+      if (result.message) setNotice(result.message)
       setSelected(null)
       setReviewNote("")
+      setNoteMissing(false)
     } catch {
       setError("Could not reach the server.")
     } finally {
@@ -461,8 +546,8 @@ export default function ReviewQueue() {
         <div className="mb-8">
           <h1 className="text-2xl font-bold mb-2">Human Review Queue</h1>
           <p className="text-gray-400 text-sm">
-            Bugs flagged for human review by the Escalation Agent. Review, approve, or reject
-            the AI-generated analysis before it&apos;s sent to the reporter.
+            Bugs flagged for human review by the Escalation Agent. Approve the AI&apos;s solution, or reject it with a
+            reason. You can then request a revision from the AI using your note, or handle the bug manually.
           </p>
         </div>
 
@@ -505,7 +590,7 @@ export default function ReviewQueue() {
                   {pending.map(item => (
                     <div key={item.id}
                       id={`item-${item.id}`}
-                      onClick={() => { setSelected(item); setReviewNote("") }}
+                      onClick={() => { setSelected(item); setReviewNote(""); setNoteMissing(false); setError("") }}
                       className={`bg-gray-900 border rounded-xl p-5 cursor-pointer transition-all hover:border-orange-700 ${
                         selected?.id === item.id ? "border-orange-700 bg-orange-900/10" : "border-orange-800/50"
                       }`}>
@@ -518,6 +603,12 @@ export default function ReviewQueue() {
                             <span className="text-xs font-medium px-2 py-0.5 rounded border bg-gray-800 text-gray-400 border-gray-700">
                               {item.user_priority}
                             </span>
+                            {(item.revision ?? 0) > 0 && (
+                              <span className="text-xs font-medium px-2 py-0.5 rounded border bg-blue-900/30 text-blue-300 border-blue-800">
+                                Round {(item.revision ?? 0) + 1} · revised answer
+                              </span>
+                            )}
+                            <JiraLink item={item} />
                             <span className={`text-xs font-medium px-2 py-0.5 rounded border ${
                               item.severity === "Critical" ? "bg-red-900/40 text-red-400 border-red-800" :
                               item.severity === "High"     ? "bg-orange-900/40 text-orange-400 border-orange-800" :
@@ -543,6 +634,9 @@ export default function ReviewQueue() {
                       {/* Expanded review panel */}
                       {selected?.id === item.id && (
                         <div className="mt-5 pt-5 border-t border-gray-800" onClick={e => e.stopPropagation()}>
+                          {(item.history?.length ?? 0) > 0 && (
+                            <div className="mb-5"><History events={item.history ?? []} /></div>
+                          )}
                           {item.draft_response ? (
                             <>
                               <p className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-3">AI Draft Response</p>
@@ -558,32 +652,60 @@ export default function ReviewQueue() {
                             <>
                               <div className="mb-4">
                                 <label className="block text-xs font-medium text-gray-400 mb-2">
-                                  Reviewer note (optional)
+                                  Reviewer note <span className="text-gray-600">(optional to approve, required to reject)</span>
                                 </label>
                                 <textarea
-                                  className="w-full bg-gray-950 border border-gray-700 rounded-lg px-3 py-2.5 text-white placeholder-gray-600 focus:outline-none focus:border-blue-500 text-sm resize-none"
-                                  rows={2}
-                                  placeholder="Add any notes about this review decision..."
+                                  ref={noteRef}
+                                  className={`w-full bg-gray-950 border rounded-lg px-3 py-2.5 text-white placeholder-gray-600 focus:outline-none text-sm resize-none ${
+                                    noteMissing ? "border-red-500 focus:border-red-500" : "border-gray-700 focus:border-blue-500"
+                                  }`}
+                                  rows={3}
+                                  placeholder="Required to reject: what is wrong, and what should be done instead? The reporter will see this and it is added to the Jira ticket."
                                   value={reviewNote}
-                                  onChange={e => setReviewNote(e.target.value)}
+                                  onChange={e => {
+                                    setReviewNote(e.target.value)
+                                    if (e.target.value.trim().length >= MIN_REJECT_NOTE) { setNoteMissing(false); setError("") }
+                                  }}
                                 />
+                                {noteMissing && (
+                                  <p className="mt-1.5 text-xs text-red-400">Add a note (at least {MIN_REJECT_NOTE} characters) to reject.</p>
+                                )}
                               </div>
+                              <button
+                                disabled={submitting}
+                                onClick={() => handleDecision(item.id, "approved")}
+                                className="w-full mb-3 bg-green-700 hover:bg-green-600 disabled:opacity-40 text-white font-medium py-2.5 rounded-lg text-sm transition-colors"
+                              >
+                                ✓ Approve solution
+                              </button>
                               <div className="flex flex-col gap-3 sm:flex-row">
                                 <button
-                                  disabled={submitting}
-                                  onClick={() => handleDecision(item.id, "approved")}
-                                  className="flex-1 bg-green-700 hover:bg-green-600 disabled:opacity-40 text-white font-medium py-2.5 rounded-lg text-sm transition-colors"
+                                  disabled={submitting || (item.revision ?? 0) >= maxRevisions}
+                                  onClick={() => handleDecision(item.id, "rejected", "retry")}
+                                  title={(item.revision ?? 0) >= maxRevisions ? "The maximum number of AI revisions has been reached for this bug" : ""}
+                                  className="flex-1 bg-gray-800 hover:bg-red-900/40 disabled:opacity-40 disabled:hover:bg-gray-800 border border-gray-700 hover:border-red-700 text-gray-300 hover:text-red-400 font-medium py-2.5 rounded-lg text-sm transition-colors"
                                 >
-                                  ✓ Approve — send to reporter
+                                  <span className="block">✗ Reject &amp; revise with my note</span>
+                                  <span className="block text-xs font-normal opacity-70 mt-0.5">
+                                    AI rewrites the solution using your note · round {(item.revision ?? 0) + 1} of {maxRevisions + 1}
+                                  </span>
                                 </button>
                                 <button
                                   disabled={submitting}
-                                  onClick={() => handleDecision(item.id, "rejected")}
+                                  onClick={() => handleDecision(item.id, "rejected", "handoff")}
                                   className="flex-1 bg-gray-800 hover:bg-red-900/40 disabled:opacity-40 border border-gray-700 hover:border-red-700 text-gray-300 hover:text-red-400 font-medium py-2.5 rounded-lg text-sm transition-colors"
                                 >
-                                  ✗ Reject — needs rework
+                                  <span className="block">✗ Reject &amp; handle manually</span>
+                                  <span className="block text-xs font-normal opacity-70 mt-0.5">
+                                    Note required · no AI action · ticket flagged for you
+                                  </span>
                                 </button>
                               </div>
+                              {(item.revision ?? 0) >= maxRevisions && (
+                                <p className="mt-3 text-xs text-gray-500">
+                                  The AI has used all its revisions for this bug, so it can only be handled manually now.
+                                </p>
+                              )}
                             </>
                           ) : null}
                         </div>
@@ -639,11 +761,13 @@ export default function ReviewQueue() {
                           <p className="w-full min-w-0 truncate text-sm text-gray-300 sm:w-auto sm:flex-1">{item.bug_title || "Untitled bug"}</p>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className={`text-xs font-medium px-2 py-0.5 rounded border ${
-                              item.status === "approved"
-                                ? "bg-green-900/40 text-green-400 border-green-800"
-                                : "bg-red-900/40 text-red-400 border-red-800"
+                              item.status === "approved" ? "bg-green-900/40 text-green-400 border-green-800" :
+                              item.revising              ? "bg-blue-900/40 text-blue-300 border-blue-800 animate-pulse" :
+                                                           "bg-red-900/40 text-red-400 border-red-800"
                             }`}>
-                              {item.status === "approved" ? "✓ Approved" : "✗ Rejected"}
+                              {item.status === "approved" ? "✓ Approved" :
+                               item.revising              ? "↻ Revision in progress" :
+                               item.next_step === "handoff" ? "✗ Rejected · manual follow-up" : "✗ Rejected"}
                             </span>
                             {item.reviewed_by && (
                               <span className="text-xs text-gray-600">by {item.reviewed_by}</span>
@@ -663,7 +787,23 @@ export default function ReviewQueue() {
                               {item.reviewed_at && (
                                 <span>Reviewed: <span className="text-gray-300">{new Date(item.reviewed_at).toLocaleString()}</span></span>
                               )}
+                              {(item.revision ?? 0) > 0 && (
+                                <span>Rewrites so far: <span className="text-gray-300">{item.revision}</span></span>
+                              )}
                             </div>
+
+                            {item.jira_key && <div><JiraLink item={item} /></div>}
+
+                            {item.revising && (
+                              <p className="text-sm text-blue-300 bg-blue-900/20 border border-blue-800/50 rounded-lg px-4 py-3">
+                                A revision is in progress: the AI is rewriting the solution using your note. It will return to <span className="font-medium">Pending review</span> when it is ready.
+                              </p>
+                            )}
+                            {item.status === "rejected" && !item.revising && item.next_step === "handoff" && (
+                              <p className="text-sm text-orange-300 bg-orange-900/20 border border-orange-800/50 rounded-lg px-4 py-3">
+                                Marked for manual follow-up. There is no further AI action; the reporter has been told a reviewer will follow up directly, and the Jira ticket is flagged.
+                              </p>
+                            )}
 
                             <div className="flex flex-wrap gap-1">
                               {item.escalation_reasons.map(r => (
@@ -678,12 +818,14 @@ export default function ReviewQueue() {
                               <p className="text-sm text-gray-400 whitespace-pre-wrap">{item.issue_description}</p>
                             </div>
 
-                            {item.reviewer_note && (
+                            {(item.history?.length ?? 0) > 0 ? (
+                              <History events={item.history ?? []} />
+                            ) : item.reviewer_note ? (
                               <div>
                                 <p className="text-xs font-medium text-gray-400 uppercase tracking-wider mb-2">Reviewer note</p>
                                 <p className="text-sm text-gray-300 bg-gray-800/50 rounded-lg px-4 py-3">{item.reviewer_note}</p>
                               </div>
-                            )}
+                            ) : null}
 
                             {item.draft_response ? (
                               <div>

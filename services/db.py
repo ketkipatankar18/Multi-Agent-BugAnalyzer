@@ -881,6 +881,24 @@ _SCHEMA: list[str] = [
     "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS vote TEXT CHECK (vote IN ('up', 'down'))",
     "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS vote_reason TEXT",
     "ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS is_retry BOOLEAN NOT NULL DEFAULT FALSE",
+    # ── Review loop: the Jira ticket of each escalated analysis, revision rounds, decision history ──
+    "ALTER TABLE analyses ADD COLUMN IF NOT EXISTS jira_key TEXT",
+    "ALTER TABLE analyses ADD COLUMN IF NOT EXISTS jira_url TEXT",
+    "ALTER TABLE analyses ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS next_step TEXT",
+    "ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS revising BOOLEAN NOT NULL DEFAULT FALSE",
+    """
+    CREATE TABLE IF NOT EXISTS review_events (
+        id          BIGSERIAL PRIMARY KEY,
+        analysis_id TEXT NOT NULL REFERENCES analyses(id) ON DELETE CASCADE,
+        round       INTEGER NOT NULL DEFAULT 0,
+        action      TEXT NOT NULL,
+        note        TEXT DEFAULT '',
+        actor       TEXT,
+        created_at  TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_review_events_analysis ON review_events(analysis_id, id)",
 ]
 
 
@@ -918,12 +936,14 @@ def save_analysis(
                     user_priority, category, component, severity, confidence,
                     draft_response, escalated, escalation_reasons, retrieved_issues, evidence,
                     severity_assessment,
-                    response_time_secs, client_ip
+                    response_time_secs, client_ip,
+                    jira_key, jira_url
                 ) VALUES (
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s,
-                    %s, %s, %s
+                    %s, %s, %s,
+                    %s, %s
                 )
                 """,
                 (
@@ -945,6 +965,8 @@ def save_analysis(
                     json.dumps(severity_info, default=str),
                     round(response_time_secs, 2),
                     client_ip,
+                    escalation.get("jira_ticket_key"),
+                    escalation.get("jira_ticket_url"),
                 ),
             )
             if escalated:
@@ -975,8 +997,9 @@ def get_analysis_status(analysis_id: str) -> dict | None:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT a.id, a.escalated,
-                       r.status AS review_status, r.reviewed_at, r.reviewer_note
+                SELECT a.id, a.escalated, a.revision, a.draft_response, a.confidence, a.evidence,
+                       r.status AS review_status, r.reviewed_at, r.reviewer_note,
+                       r.next_step, r.revising
                 FROM   analyses a
                 LEFT JOIN review_queue r ON r.id = a.id
                 WHERE  a.id = %s
@@ -987,13 +1010,26 @@ def get_analysis_status(analysis_id: str) -> dict | None:
 
     if row is None:
         return None
-    return {
+    out = {
         "id"           : row["id"],
         "escalated"    : bool(row["escalated"]),
         "review_status": row["review_status"],
         "reviewed_at"  : row["reviewed_at"],
         "reviewer_note": row["reviewer_note"] or "",
+        "next_step"    : row["next_step"],
+        "revising"     : bool(row["revising"]),
+        "revision"     : row["revision"] or 0,
     }
+    if out["revision"] > 0:
+        # The answer was rewritten after a reviewer's feedback: the page must show the new one
+        try:
+            evidence = json.loads(row["evidence"] or "[]")
+        except Exception:
+            evidence = []
+        out.update({"draft_response": row["draft_response"] or "",
+                    "confidence": row["confidence"] or 0.0, "evidence": evidence})
+    return out
+
 
 
 def get_analysis(analysis_id: str) -> dict | None:
@@ -1004,9 +1040,10 @@ def get_analysis(analysis_id: str) -> dict | None:
                 """
                 SELECT id, bug_title, issue_description, stack_trace,
                        user_priority, draft_response,
-                       category, severity, confidence,
+                       category, component, severity, confidence,
                        escalated, escalation_reasons,
-                       evidence, retrieved_issues, severity_assessment
+                       evidence, retrieved_issues, severity_assessment,
+                       revision, jira_key, jira_url
                 FROM   analyses
                 WHERE  id = %s
                 """,
@@ -1027,8 +1064,10 @@ def list_review_queue(limit: int = 200) -> list[dict]:
                 """
                 SELECT a.id, a.bug_title, a.issue_description, a.user_priority,
                        a.draft_response, a.escalation_reasons, a.severity, a.confidence,
+                       a.jira_key, a.jira_url, a.revision,
                        r.created_at AS timestamp, r.status,
-                       r.reviewer_note, r.reviewed_by, r.reviewed_at
+                       r.reviewer_note, r.reviewed_by, r.reviewed_at,
+                       r.next_step, r.revising
                 FROM   review_queue r
                 JOIN   analyses     a ON a.id = r.id
                 ORDER BY (r.status = 'pending') DESC, r.created_at DESC
@@ -1038,6 +1077,7 @@ def list_review_queue(limit: int = 200) -> list[dict]:
             )
             rows = cur.fetchall()
 
+    history = list_review_events([r["id"] for r in rows])
     items = []
     for row in rows:
         item = dict(row)
@@ -1045,8 +1085,40 @@ def list_review_queue(limit: int = 200) -> list[dict]:
         item["confidence"]         = item["confidence"] or 0.0
         item["severity"]           = item["severity"] or "Unknown"
         item["reviewer_note"]      = item["reviewer_note"] or ""
+        item["revision"]           = item["revision"] or 0
+        item["revising"]           = bool(item["revising"])
+        item["history"]            = history.get(item["id"], [])
         items.append(item)
     return items
+
+
+def _add_review_event(cur, analysis_id: str, round_: int, action: str, note: str, actor: str | None) -> None:
+    cur.execute(
+        "INSERT INTO review_events (analysis_id, round, action, note, actor, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (analysis_id, round_, action, note or "", actor, _now()),
+    )
+
+
+def list_review_events(analysis_ids: list[str]) -> dict[str, list[dict]]:
+    """Decision history (oldest first) for each analysis id."""
+    if not analysis_ids:
+        return {}
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT analysis_id, round, action, note, actor, created_at "
+                "FROM review_events WHERE analysis_id = ANY(%s) ORDER BY id",
+                (list(analysis_ids),),
+            )
+            rows = cur.fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["analysis_id"], []).append(
+            {"round": r["round"], "action": r["action"], "note": r["note"] or "",
+             "actor": r["actor"], "created_at": r["created_at"]}
+        )
+    return out
 
 
 def update_review(
@@ -1054,24 +1126,125 @@ def update_review(
     status: str,
     reviewer_note: str = "",
     reviewed_by: str | None = None,
-) -> bool:
+    next_step: str | None = None,
+    max_revisions: int = 2,
+) -> dict | None:
+    """
+    Record a reviewer's decision on a PENDING item.
+
+    Returns None if the item does not exist, {"conflict": True, ...} if it was already decided
+    (so a double click or two reviewers can't decide twice), otherwise what was recorded.
+    A rejection carries next_step: "retry" (the AI drafts a revised answer from the reviewer's note;
+    only while fewer than max_revisions rounds were used) or "handoff" (the reviewer takes it from here).
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT r.status, a.revision, a.jira_key, a.jira_url, a.bug_title,
+                       a.user_priority, a.confidence
+                FROM   review_queue r JOIN analyses a ON a.id = r.id
+                WHERE  r.id = %s
+                FOR UPDATE OF r
+                """,
+                (item_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            if row["status"] != "pending":
+                return {"conflict": True, "status": row["status"]}
+
+            revision = row["revision"] or 0
+            if status == "approved":
+                next_step = None
+            else:
+                next_step = next_step if next_step in ("retry", "handoff") else "handoff"
+                if next_step == "retry" and revision >= max_revisions:
+                    next_step = "handoff"
+            revising = (status == "rejected" and next_step == "retry")
+
+            cur.execute(
+                """
+                UPDATE review_queue
+                SET    status = %s, reviewer_note = %s, reviewed_by = %s, reviewed_at = %s,
+                       next_step = %s, revising = %s
+                WHERE  id = %s
+                """,
+                (status, reviewer_note, reviewed_by, _now(), next_step, revising, item_id),
+            )
+            _add_review_event(cur, item_id, revision, status, reviewer_note, reviewed_by)
+
+    return {
+        "id": item_id, "status": status, "next_step": next_step, "revision": revision,
+        "jira_key": row["jira_key"], "jira_url": row["jira_url"],
+        "bug_title": row["bug_title"], "user_priority": row["user_priority"],
+        "confidence": row["confidence"] or 0.0,
+    }
+
+
+def finish_revision(analysis_id: str, draft_response: str, confidence: float, evidence: list) -> int | None:
+    """
+    Store the AI's revised answer and put the item back in the queue for the next review round.
+    Returns the new revision number, or None if the analysis is gone.
+    """
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
+                UPDATE analyses
+                SET    draft_response = %s, confidence = %s, evidence = %s, revision = revision + 1
+                WHERE  id = %s
+                RETURNING revision
+                """,
+                (draft_response, confidence, json.dumps(evidence, default=str), analysis_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            cur.execute(
+                """
                 UPDATE review_queue
-                SET    status = %s, reviewer_note = %s,
-                       reviewed_by = %s, reviewed_at = %s
+                SET    status = 'pending', reviewer_note = '', reviewed_by = NULL, reviewed_at = NULL,
+                       next_step = NULL, revising = FALSE, created_at = %s
                 WHERE  id = %s
                 """,
-                (status, reviewer_note, reviewed_by, _now(), item_id),
+                (_now(), analysis_id),
             )
-            return cur.rowcount > 0
+            _add_review_event(cur, analysis_id, row[0], "revised", "", "AI")
+            return row[0]
 
 
-# ---------------------------------------------------------------------------
-# feedback
-# ---------------------------------------------------------------------------
+def fail_revision(analysis_id: str, reason: str = "") -> None:
+    """The AI could not revise the answer: hand the item to the human reviewer."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE review_queue SET revising = FALSE, next_step = 'handoff' "
+                "WHERE id = %s AND revising",
+                (analysis_id,),
+            )
+            if cur.rowcount:
+                cur.execute("SELECT revision FROM analyses WHERE id = %s", (analysis_id,))
+                rev = (cur.fetchone() or [0])[0]
+                _add_review_event(cur, analysis_id, rev, "revision_failed", reason, "AI")
+
+
+def fail_stale_revisions() -> list[str]:
+    """At startup: a revision that was running when the server stopped will never finish."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE review_queue SET revising = FALSE, next_step = 'handoff' "
+                "WHERE revising RETURNING id"
+            )
+            ids = [r[0] for r in cur.fetchall()]
+            for i in ids:
+                _add_review_event(cur, i, 0, "revision_failed", "Interrupted by a server restart", "AI")
+            return ids
+
+
+
 
 def save_feedback(
     vote: str,
