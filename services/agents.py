@@ -442,6 +442,16 @@ def _claude_stream(request_id: str, **kwargs):
             emit(request_id, "token", {"text": text})
         return stream.get_final_message()
     
+def _strip_preface(text: str) -> str:
+    """Drop a stray introduction the model sometimes writes before the first section heading
+    (e.g. a remark about how much context it has). Only a short, code-free lead-in is removed."""
+    import re as _re
+    m = _re.search(r"(?m)^#{1,4}\s*1[.)]\s", text or "")
+    if m and 0 < m.start() <= 700 and "```" not in text[:m.start()]:
+        return text[m.start():].lstrip()
+    return text
+
+
 def draft_response_agent(state: dict) -> dict:
     log.info("[DraftResponse] Running ...")
  
@@ -518,6 +528,8 @@ Automated assessment:
 
 If the retrieved tickets already give you sufficient context to write a 
 confident analysis, do NOT call any tools — proceed directly to the analysis.
+
+Your reply must start with the heading line "### 1. Root Cause Analysis". Write nothing before it: no introduction, and no remark about tools or about how much context you have. If the tickets are only loosely related to this bug, say so inside the Root Cause section.
  
 Ticket citation rules:
 - Cite tickets only by key from the list above or from a tool result, written as plain text (e.g. AXIS2-787). Do not add links or brackets.
@@ -745,6 +757,7 @@ Keep the analysis focused:
         confidence = 0.0
 
     # ── Reconcile citations with the evidence list ─────────────────────────
+    full_text = _strip_preface(full_text)
     cited_keys = set(KEY_RE.findall(full_text))
     evidence, seen = [], set()
     for t in issues:
