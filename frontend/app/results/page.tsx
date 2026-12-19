@@ -1880,6 +1880,23 @@ function AnswerFeedback({ msg, error, onUp, onDown }: {
 }
 
 // ── Main page ─────────────────────────────────────────────────────────────────
+// A random id kept in this browser. It lets the server recognise the same bug submitted again
+// from here (a double click, a second tab) and show the first analysis instead of running another.
+function getClientId(): string {
+  try {
+    let id = localStorage.getItem("client_id")
+    if (!id) {
+      id = (typeof crypto !== "undefined" && "randomUUID" in crypto)
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2) + Date.now().toString(36)
+      localStorage.setItem("client_id", id)
+    }
+    return id
+  } catch {
+    return ""   // storage blocked (private mode): the server falls back to the network address
+  }
+}
+
 export default function Results() {
   // Final result
   const [solution, setSolution]             = useState("")
@@ -1945,9 +1962,10 @@ export default function Results() {
 
     const startJob = async () => {
       try {
+        const clientId = getClientId()
         const res = await fetch(`${API_URL}/analyze`, {
           method : "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(clientId ? { "X-Client-Id": clientId } : {}) },
           credentials: "include",   
           body   : JSON.stringify({
             issue_description: issue,

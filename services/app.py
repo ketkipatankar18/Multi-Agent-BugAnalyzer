@@ -1568,9 +1568,11 @@ Roles: admin (full access) | viewer (read-only, no review actions)
 from typing import Annotated
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 import threading
@@ -1610,7 +1612,7 @@ from auth import (
     verify_password,
 )
 from graph import build_graph
-from agents import _excerpt
+from agents import _excerpt, dispatch_escalation
 
 # Optional Kafka producer — imported lazily so the app starts without Kafka
 try:
@@ -1627,6 +1629,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
 )
 logger = logging.getLogger("buganalyzer.app")
+# httpx logs every request URL at INFO, and the Slack webhook URL is a secret
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ── Config ────────────────────────────────────────────────────────────────────
 MAX_ANALYSES_PER_DAY = int(os.getenv("MAX_ANALYSES_PER_DAY", "300"))
@@ -1640,6 +1645,13 @@ FRONTEND_ORIGINS = [
     for o in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
     if o.strip()
 ]
+# Identical bug submitted again → reuse the first analysis instead of running it again.
+# Bump PIPELINE_VERSION after changing prompts or models, so older results are not reused.
+PIPELINE_VERSION = os.getenv("PIPELINE_VERSION", "1")
+# Reuse is per browser by default, so one visitor never sees another visitor's follow-up chat.
+# Set DEDUPE_ACROSS_VISITORS=true to share one analysis between everyone who submits the same bug.
+DEDUPE_ACROSS_VISITORS = os.getenv("DEDUPE_ACROSS_VISITORS", "false").lower() == "true"
+_REUSABLE_STATUSES = ("queued", "running", "done")
 
 # ── Thread pool for blocking LangGraph calls ──────────────────────────────────
 _executor = ThreadPoolExecutor(max_workers=JOB_WORKERS, thread_name_prefix="bg-worker")
@@ -1823,6 +1835,88 @@ class JobResponse(BaseModel):
     message: str
 
 
+# ── Duplicate-submission guard ────────────────────────────────────────────────
+
+def _client_scope(request: Request) -> str:
+    """Who the reuse applies to: this browser (X-Client-Id header), else this IP address."""
+    if DEDUPE_ACROSS_VISITORS:
+        return "all"
+    cid = (request.headers.get("x-client-id") or "").strip()
+    if 8 <= len(cid) <= 64 and re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+        return "c:" + cid
+    return "ip:" + (request.client.host if request.client else "unknown")
+
+
+def _fingerprint(body: "AnalyzeRequest", scope: str) -> str:
+    """Same bug → same value. Case and extra spaces or line breaks don't matter; any real edit does."""
+    def norm(s: Optional[str]) -> str:
+        return re.sub(r"\s+", " ", s or "").strip().casefold()
+    parts = [PIPELINE_VERSION, scope, norm(body.bug_title), norm(body.issue_description),
+             norm(body.stack_trace), norm(body.user_priority)]
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+def _result_key(body: "AnalyzeRequest") -> str:
+    return jobs.result_key(PIPELINE_VERSION, body.bug_title, body.issue_description,
+                           body.stack_trace, body.user_priority)
+
+
+def _looks_healthy(result: dict, body: "AnalyzeRequest") -> bool:
+    """
+    Only a complete, normal run is worth sharing. The agents swallow LLM errors and fall back to
+    defaults, so a degraded run looks like a success; recognise those defaults and don't cache them.
+    """
+    try:
+        if len(str(result.get("draft_response") or "").strip()) < 50:
+            return False
+        sev = result.get("severity_assessment") or {}
+        if not sev.get("recommended_priority") or "Unable to assess" in str(sev.get("reasoning", "")):
+            return False
+        cls = result.get("classification") or {}
+        if not cls or cls.get("enriched_query") == body.issue_description and cls.get("component") == "other":
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _find_reusable(fp: str) -> Optional[str]:
+    """Job id of an identical analysis that is running or finished, else None. Read-only."""
+    try:
+        existing = jobs.fingerprint_job(fp)
+        if existing and jobs.job_status(existing) in _REUSABLE_STATUSES:
+            return existing
+    except Exception:
+        logger.warning("[Dedupe] Lookup failed — running a fresh analysis", exc_info=True)
+    return None
+
+
+async def _claim_or_reuse(fp: str, job_id: str) -> Optional[str]:
+    """
+    Atomically claim the fingerprint for job_id.
+    Returns None when job_id now owns it (the caller runs the pipeline), or the id of an
+    identical job to reuse. Two simultaneous requests can never both win the claim.
+    """
+    try:
+        for _ in range(3):
+            claimed, existing = jobs.claim_fingerprint(fp, job_id)
+            if claimed:
+                return None
+            if existing is None:            # the key expired between the two steps — try again
+                continue
+            for _ in range(8):              # the winner may still be creating its job: give it a moment
+                status = jobs.job_status(existing)
+                if status in _REUSABLE_STATUSES:
+                    return existing
+                if status == "failed":
+                    break
+                await asyncio.sleep(0.15)
+            jobs.release_fingerprint(fp, existing)   # failed or vanished: free the key and claim it
+    except Exception:
+        logger.warning("[Dedupe] Claim failed — running a fresh analysis", exc_info=True)
+    return None
+
+
 class FeedbackRequest(BaseModel):
     vote: str = Field(..., pattern="^(up|down)$")
     analysis_id: Optional[str] = None
@@ -1889,20 +1983,68 @@ def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) ->
         _active_pipelines += 1
     start = time.time()
     try:
-        jobs.emit(job_id, "status", {"message": "Classifying bug…"})
+        # Has any visitor already had this exact bug analysed? Then reuse it: no LLM calls at all.
+        # This visitor still gets their own job, analysis row, chat and review-queue entry below.
+        result_key = _result_key(req)
+        cached     = None
+        try:
+            cached = jobs.get_cached_result(result_key)
+        except Exception:
+            logger.warning("[Cache] Lookup failed — running a fresh analysis", exc_info=True)
+        reused = cached is not None
 
-        graph = app.state.graph  # compiled in lifespan
-        result = graph.invoke({
-            "request_id":        job_id,
-            "issue_description": req.issue_description,
-            "bug_title":         req.bug_title,
-            "stack_trace":       req.stack_trace or "",
-            "user_priority":     req.user_priority,
-            "agent_status":      {},
-            "mcp_tool_calls":    [],
-            "mcp_tool_inputs":   [],
-            "agent_timings":     {},
-        })
+        if reused:
+            logger.info("[Cache] Reusing the finished analysis of this exact bug for job %s…", job_id[:8])
+            jobs.emit(job_id, "status", {"message": "Showing the earlier analysis of this exact bug…"})
+            result = cached
+            result["request_id"] = job_id      # never point this visitor at someone else's analysis id
+
+            # This visitor's report is still escalated (Slack + Jira, labelled as a repeat of the first
+            # one); only the LLM work is skipped. Same reasons as the original analysis.
+            esc = result.get("escalation_decision") or {}
+            if esc.get("escalate"):
+                try:
+                    slack_r, jira_r, report = dispatch_escalation(
+                        {"request_id": job_id, "bug_title": req.bug_title,
+                         "issue_description": req.issue_description,
+                         "stack_trace": req.stack_trace or "", "user_priority": req.user_priority},
+                        list(esc.get("reasons") or []),
+                        result.get("severity_assessment") or {},
+                        float(result.get("confidence_score") or 0),
+                    )
+                    result["escalation_decision"] = {
+                        **esc,
+                        "slack_notified"  : slack_r.get("status") == "sent",
+                        "jira_ticket_key" : jira_r.get("ticket_key"),
+                        "jira_ticket_url" : jira_r.get("url"),
+                        "report_number"   : report.get("number"),
+                        "repeat_of"       : report.get("original_ticket_key") if report.get("repeat") else None,
+                    }
+                except Exception:
+                    logger.warning("[Cache] Escalation notification failed (non-fatal)", exc_info=True)
+        else:
+            jobs.emit(job_id, "status", {"message": "Classifying bug…"})
+
+            graph = app.state.graph  # compiled in lifespan
+            result = graph.invoke({
+                "request_id":        job_id,
+                "issue_description": req.issue_description,
+                "bug_title":         req.bug_title,
+                "stack_trace":       req.stack_trace or "",
+                "user_priority":     req.user_priority,
+                "agent_status":      {},
+                "mcp_tool_calls":    [],
+                "mcp_tool_inputs":   [],
+                "agent_timings":     {},
+            })
+
+            if _looks_healthy(result, req):
+                try:
+                    jobs.cache_result(result_key, result)
+                except Exception:
+                    logger.warning("[Cache] Could not store the result (non-fatal)", exc_info=True)
+            else:
+                logger.info("[Cache] Result looks degraded — not shared with later visitors")
 
         elapsed = round(time.time() - start, 2)
 
@@ -1922,8 +2064,8 @@ def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) ->
             request_id=job_id,
             state=result,
             response_time_secs=elapsed,
-            tool_calls_made=result.get("mcp_tool_calls", []),
-            tool_inputs_log=result.get("mcp_tool_inputs", []),
+            tool_calls_made=[] if reused else result.get("mcp_tool_calls", []),
+            tool_inputs_log=[] if reused else result.get("mcp_tool_inputs", []),
         )
 
         # ── Kafka event ───────────────────────────────────────────────────
@@ -2034,25 +2176,57 @@ async def analyze(
     body: AnalyzeRequest = Body(...),
     # user: dict = Depends(get_current_user),
 ):
-    today_count = db.count_analyses_today()
-    if today_count >= MAX_ANALYSES_PER_DAY:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Daily analysis limit ({MAX_ANALYSES_PER_DAY}) reached. Try again tomorrow.",
+    # The same bug again (a double click, a second tab): show the first analysis instead of
+    # running everything again. No tokens are spent and nothing is escalated a second time.
+    # This comes before the limits below because a reused result costs nothing.
+    fp     = _fingerprint(body, _client_scope(request))
+    job_id = str(uuid.uuid4())
+    reuse  = _find_reusable(fp)
+
+    if reuse is None:
+        # A bug that was already analysed is served from the cache: no LLM tokens, so the daily
+        # cap and the busy check (which protect spend and capacity) don't apply to it.
+        try:
+            cached = jobs.has_cached_result(_result_key(body))
+        except Exception:
+            cached = False
+
+        if not cached:
+            today_count = db.count_analyses_today()
+            if today_count >= MAX_ANALYSES_PER_DAY:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Daily analysis limit ({MAX_ANALYSES_PER_DAY}) reached. Try again tomorrow.",
+                )
+
+            with _pipeline_lock:
+                if _active_pipelines >= MAX_CONCURRENT_PIPELINES:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Server busy — too many analyses running. Please wait a moment and retry.",
+                    )
+
+        # Claim this bug for our job, unless an identical request claimed it a moment ago
+        reuse = await _claim_or_reuse(fp, job_id)
+
+    if reuse is not None:
+        logger.info("[Dedupe] Identical bug already submitted — reusing job %s…", reuse[:8])
+        return JobResponse(
+            job_id=reuse,
+            status=jobs.job_status(reuse) or "running",
+            message="This exact bug was already submitted, so that analysis is shown. No new analysis was run.",
         )
 
-    # Generate job_id here, pass it to create_job
-    job_id = str(uuid.uuid4())
-    with _pipeline_lock:
-        if _active_pipelines >= MAX_CONCURRENT_PIPELINES:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Server busy — too many analyses running. Please wait a moment and retry.",
-            )
-    jobs.create_job(job_id)
     client_ip = request.client.host if request.client else None
-
-    _executor.submit(_run_pipeline, job_id, body, client_ip)
+    try:
+        jobs.create_job(job_id)
+        _executor.submit(_run_pipeline, job_id, body, client_ip)
+    except Exception:
+        try:
+            jobs.release_fingerprint(fp, job_id)    # don't leave the bug pointing at a job that never ran
+        except Exception:
+            pass
+        raise
 
     return JobResponse(
         job_id=job_id,

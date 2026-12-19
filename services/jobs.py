@@ -131,14 +131,21 @@ REDIS_URL       redis://[:password@]host:port/db   (default redis://localhost:63
 JOB_WORKERS     ThreadPoolExecutor workers          (default 8)
 JOB_MAX_PENDING backpressure limit (queued+running) (default 50)
 JOB_TTL_SECS    expire keys after N seconds         (default 3600)
+DEDUPE_TTL_SECS how long an identical bug keeps pointing at its job (default = JOB_TTL_SECS)
+ESCALATION_DEDUPE_TTL_SECS window in which repeat reports of one bug are grouped (default 24 hours)
+ESCALATION_MAX_REPORTS max Slack/Jira escalations per bug per window (default 10)
+RESULT_CACHE_TTL_SECS how long a finished analysis is reused for identical bugs (default 24 hours)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import hashlib
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import redis
 
@@ -154,6 +161,18 @@ JOB_WORKERS     = int(os.environ.get("JOB_WORKERS",     "8"))
 JOB_MAX_PENDING = int(os.environ.get("JOB_MAX_PENDING", "50"))
 JOB_TTL_SECS    = int(os.environ.get("JOB_TTL_SECS",   "3600"))
 REDIS_URL        = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+DEDUPE_TTL_SECS  = int(os.environ.get("DEDUPE_TTL_SECS", str(JOB_TTL_SECS)))
+
+
+def _safe_url(url: str) -> str:
+    """The Redis address without its password, safe to write to logs."""
+    try:
+        p = urlsplit(url)
+        if not p.hostname:
+            return "redis"
+        return f"{p.scheme}://{p.hostname}" + (f":{p.port}" if p.port else "") + (p.path or "")
+    except Exception:
+        return "redis"
 
 # ---------------------------------------------------------------------------
 # Redis client (module-level singleton, thread-safe)
@@ -173,7 +192,7 @@ def _r() -> redis.Redis:
             retry_on_timeout=True,
         )
         _redis.ping()   # fail fast on misconfiguration
-        log.info(f"[Jobs] Redis connected: {REDIS_URL}")
+        log.info(f"[Jobs] Redis connected: {_safe_url(REDIS_URL)}")
     return _redis
 
 
@@ -291,6 +310,53 @@ def pending_count() -> int:
     return cnt
 
 
+# ---------------------------------------------------------------------------
+# Duplicate-submission guard
+#
+# One Redis key per bug fingerprint points at the job that analyses it. A second,
+# identical submission (a double click, a second tab) reuses that job instead of
+# running the whole pipeline again, so it costs no tokens and cannot escalate twice.
+# ---------------------------------------------------------------------------
+
+def _fp_key(fp: str) -> str:
+    return f"analyze:fp:{fp}"
+
+
+# Delete the key only if it still points at the job we looked at (compare-and-delete)
+_RELEASE_IF_SAME = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+)
+
+
+def fingerprint_job(fp: str) -> str | None:
+    """The job id currently registered for this fingerprint, if any."""
+    return _r().get(_fp_key(fp))
+
+
+def claim_fingerprint(fp: str, job_id: str) -> tuple[bool, str | None]:
+    """
+    Atomically register job_id for this fingerprint.
+    Returns (True, None) if we now own it, or (False, existing_job_id) if another job got there first.
+    existing_job_id is None only if the key expired between the two steps; callers just retry.
+    """
+    r   = _r()
+    key = _fp_key(fp)
+    if r.set(key, job_id, nx=True, ex=DEDUPE_TTL_SECS):
+        return True, None
+    return False, r.get(key)
+
+
+def release_fingerprint(fp: str, job_id: str) -> None:
+    """Forget the fingerprint, but only if it still points at job_id."""
+    _r().eval(_RELEASE_IF_SAME, 1, _fp_key(fp), job_id)
+
+
+def job_status(job_id: str) -> str | None:
+    """'queued' | 'running' | 'done' | 'failed', or None if the job is gone (expired / never created)."""
+    job = get_job(job_id)
+    return None if job is None else job.status
+
+
 def emit(job_id: str, event: str, data: dict | None = None) -> None:
     """
     Append one SSE event to the job's Redis list.
@@ -345,6 +411,101 @@ def submit(job_id: str, fn, *args) -> None:
             job.status = "failed"
 
     _executor.submit(_run)
+
+
+# ── Finished-analysis cache (shared by ALL visitors) ───────────────────────────
+# The LLM agents are the only thing that costs money. Once one visitor's analysis of a bug has
+# finished, every later identical bug reuses it: nothing is sent to the LLMs again. Each visitor still
+# gets their OWN job, analysis row, chat and review-queue entry; only the pipeline's output is shared.
+
+RESULT_TTL_SECS      = int(os.environ.get("RESULT_CACHE_TTL_SECS", str(24 * 3600)))
+RESULT_MAX_BYTES     = int(os.environ.get("RESULT_CACHE_MAX_BYTES", str(1_500_000)))
+
+
+def result_key(version: str, title: str | None, description: str | None,
+               stack_trace: str | None, priority: str | None) -> str:
+    """Same bug (and same pipeline version and priority) -> same key. Stores no bug text."""
+    raw = "\x1f".join((version, _norm(title), _norm(description), _norm(stack_trace), _norm(priority)))
+    return "analyze:result:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def has_cached_result(key: str) -> bool:
+    return bool(_r().exists(key))
+
+
+def get_cached_result(key: str) -> dict | None:
+    raw = _r().get(key)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def cache_result(key: str, result: dict) -> bool:
+    """Store a finished pipeline result. Returns False (and stores nothing) if it is unusable or too big."""
+    raw = json.dumps(result, default=str)
+    if len(raw) > RESULT_MAX_BYTES:
+        return False
+    _r().set(key, raw, ex=RESULT_TTL_SECS)
+    return True
+
+
+# ── Escalation reports per bug ─────────────────────────────────────────────────
+# Every real report of an escalated bug is escalated: its own Slack message and its own Jira ticket.
+# The 2nd, 3rd... report of the SAME bug is labelled "Repeat report #n of <first ticket>" so the team
+# can see they are one bug, and a per-bug cap stops a public demo being used to flood Slack/Jira.
+# (The same browser re-submitting a bug never gets here: it is handed its first analysis back.)
+# Stores only counters and the first ticket key, never bug text.
+
+ESCALATION_TTL_SECS    = int(os.environ.get("ESCALATION_DEDUPE_TTL_SECS", str(24 * 3600)))
+ESCALATION_MAX_REPORTS = int(os.environ.get("ESCALATION_MAX_REPORTS", "10"))
+
+
+def _norm(x: str | None) -> str:
+    return re.sub(r"\s+", " ", x or "").strip().casefold()
+
+
+def escalation_key(title: str | None, description: str | None, stack_trace: str | None) -> str:
+    """Same bug text -> same key. Case and extra spaces or line breaks don't matter."""
+    raw = "\x1f".join((_norm(title), _norm(description), _norm(stack_trace)))
+    return "escalated:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def register_report(key: str) -> tuple[int, dict]:
+    """
+    Count one more escalated report of this bug.
+    Returns (n, original): n == 1 for the first report; original = {"jira_ticket_key", "jira_ticket_url"}
+    of the first report's ticket (empty values while that ticket is still being created).
+    """
+    r = _r()
+    n = int(r.incr(key + ":n"))
+    if n == 1:
+        r.expire(key + ":n", ESCALATION_TTL_SECS)
+        return 1, {"jira_ticket_key": None, "jira_ticket_url": None}
+    info = r.hgetall(key + ":info") or {}
+    return n, {"jira_ticket_key": info.get("jira_ticket_key") or None,
+               "jira_ticket_url": info.get("jira_ticket_url") or None}
+
+
+def record_original(key: str, jira_key: str | None, jira_url: str | None) -> None:
+    """Remember the first report's Jira ticket so later reports can point at it."""
+    if not jira_key:
+        return
+    r = _r()
+    r.hset(key + ":info", mapping={"jira_ticket_key": jira_key, "jira_ticket_url": jira_url or ""})
+    r.expire(key + ":info", ESCALATION_TTL_SECS)
+
+
+def withdraw_report(key: str, n: int) -> None:
+    """Nothing went out for this report, so don't count it (the first one resets the bug entirely)."""
+    r = _r()
+    if n == 1:
+        r.delete(key + ":n", key + ":info")
+    else:
+        r.decr(key + ":n")
 
 
 def shutdown() -> None:

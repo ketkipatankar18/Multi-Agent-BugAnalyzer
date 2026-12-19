@@ -28,7 +28,7 @@ from mcp_tools import CLAUDE_TOOLS, execute_tool, notify_reviewer, create_jira_t
 import contextvars
 from logger import get_logger, set_request_id, request_id_var
 from resilience import with_retry
-from jobs import emit
+from jobs import emit, escalation_key, register_report, record_original, withdraw_report, ESCALATION_MAX_REPORTS
 
 log = get_logger(__name__)
 # ── Shared clients — loaded once ──────────────────────────────────────────────
@@ -759,16 +759,21 @@ Keep the analysis focused:
 # Borderline check (Groq Llama — only when confidence is 0.5-0.65):
 #   • sentiment analysis to detect user distress/urgency
 # ══════════════════════════════════════════════════════════════════════════════
-def escalation_agent(state: dict) -> dict:
-    log.info("[Escalation] Running ...")
- 
-    confidence  = state.get("confidence_score", 0.7)
-    severity    = state.get("severity_assessment", {})
-    classif     = state.get("classification", {})
-    issues      = state.get("retrieved_issues", [])
+def dispatch_escalation(state: dict, escalate_reasons: list, severity: dict, confidence: float):
+    """
+    Slack message + Jira ticket for ONE escalated report. Used by the escalation agent for a fresh
+    analysis and by the API for a visitor who is shown an analysis that was already done (no LLM
+    involved either way). Returns (slack_result, jira_result, report).
+
+    The 2nd, 3rd... report of the same bug is still escalated, but labelled "Repeat report #n of
+    <first ticket>" so the team sees they are one bug. After ESCALATION_MAX_REPORTS in a window the
+    rest are not sent, so a public demo can't flood Slack/Jira. If Redis is unavailable we simply
+    escalate as a first report: a duplicate is better than a missed escalation.
+    """
     description = state.get("issue_description", "")
     bug_title   = state.get("bug_title", "Unknown bug")
     priority    = state.get("user_priority", "Major")
+    request_id  = state.get("request_id", "")
 
     # The Jira ticket gets the priority BugAnalyzer assessed (the one the Priority Assessment
     # card shows), not the one the reporter typed. Fall back to the reporter's only when the
@@ -780,6 +785,88 @@ def escalation_agent(state: dict) -> dict:
     else:
         jira_priority, priority_source = priority, "reporter"
  
+
+    key, n, original = None, 1, {}
+    try:
+        key = escalation_key(bug_title, description, state.get("stack_trace", ""))
+        n, original = register_report(key)
+    except Exception as e:
+        log.warning(f"[Escalation] Report counter unavailable, escalating normally: {e}")
+        key, n, original = None, 1, {}
+
+    orig_key = original.get("jira_ticket_key")
+    report = {"number": n, "repeat": n > 1, "original_ticket_key": orig_key, "suppressed": False}
+
+    if n > ESCALATION_MAX_REPORTS:
+        report["suppressed"] = True
+        log.warning(f"[Escalation] Report #{n} of this bug exceeds ESCALATION_MAX_REPORTS={ESCALATION_MAX_REPORTS} "
+                    f"— Slack/Jira skipped (the analysis is still queued for human review)")
+        return {}, {}, report
+
+    tag = "" if n == 1 else (f"[Repeat report #{n} of {orig_key}] " if orig_key else f"[Repeat report #{n}] ")
+    base_review_url = os.environ.get("REVIEW_URL", "http://localhost:3000/review")
+    review_url      = f"{base_review_url}?id={request_id}" if request_id else base_review_url
+
+    slack_result = notify_reviewer(
+        bug_summary        = f"{tag}{bug_title}: {description[:150]}",
+        severity           = severity.get("severity", "Unknown"),
+        escalation_reasons = escalate_reasons,
+        review_url         = review_url
+    )
+    log.info(f"[Escalation] Slack: {slack_result.get('status')}")
+
+    repeat_note = ""
+    if n > 1:
+        repeat_note = (f"Repeat report #{n} of the same bug"
+                       + (f" (first ticket: {orig_key})" if orig_key else "")
+                       + f", reported again by another user.\nReview this report: {review_url}\n")
+
+    jira_result = create_jira_ticket(
+        summary     = f"[BugAnalyzer Escalation] {tag}{bug_title or description[:100]}",
+        # What a reviewer needs goes first: create_jira_ticket cuts the text at 2,000
+        # characters, so a long bug description or stack trace must not push it out.
+        description = (
+            repeat_note
+            + (f"Priority: {jira_priority} (assessed by BugAnalyzer; reporter set {priority})\n"
+               f"Why: {severity.get('reasoning') or 'n/a'}\n"
+               if priority_source == "assessed" else
+               f"Priority: {jira_priority} (as set by the reporter; no assessment available)\n")
+            + f"Escalation Reasons: {', '.join(escalate_reasons)}\n"
+            f"AI Confidence Score: {confidence:.2f}\n"
+            f"Severity Assessment: {severity.get('severity', 'Unknown')}\n\n"
+            f"Bug Description:\n{description}\n\n"
+            f"Stack Trace:\n{state.get('stack_trace', 'Not provided')}"
+        ),
+        priority   = jira_priority,
+        issue_type = "Bug"
+    )
+    log.info(f"[Escalation] Jira: {jira_result.get('status')} — {jira_result.get('ticket_key', '')} "
+             f"(priority {jira_priority}, {priority_source}, report #{n})")
+
+    if key:
+        try:
+            if jira_result.get("status") == "created":
+                if n == 1:
+                    record_original(key, jira_result.get("ticket_key"), jira_result.get("url"))
+            elif slack_result.get("status") != "sent":
+                withdraw_report(key, n)       # nothing went out, so a later report can try again
+        except Exception as e:
+            log.warning(f"[Escalation] Could not update the report counter: {e}")
+
+    return slack_result, jira_result, report
+
+
+def escalation_agent(state: dict) -> dict:
+    log.info("[Escalation] Running ...")
+ 
+    confidence  = state.get("confidence_score", 0.7)
+    severity    = state.get("severity_assessment", {})
+    classif     = state.get("classification", {})
+    issues      = state.get("retrieved_issues", [])
+    description = state.get("issue_description", "")
+    bug_title   = state.get("bug_title", "Unknown bug")
+    priority    = state.get("user_priority", "Major")
+
     escalate_reasons = []
  
     # ── Rule-based checks — no LLM needed ─────────────────────────────────────
@@ -842,52 +929,12 @@ def escalation_agent(state: dict) -> dict:
     action          = "human_review" if should_escalate else "show_response"
  
     # ── MCP tools — only called when escalating ────────────────────────────────
-    slack_result = {}
-    jira_result  = {}
- 
+    slack_result, jira_result = {}, {}
+    report = {"number": 1, "repeat": False, "original_ticket_key": None, "suppressed": False}
+
     if should_escalate:
         log.info(f"[Escalation] Escalating — reasons: {escalate_reasons}")
- 
-        # Tool 3: Slack notification
-        # slack_result = notify_reviewer(
-        #     bug_summary        = f"{bug_title}: {description[:150]}",
-        #     severity           = severity.get("severity", "Unknown"),
-        #     escalation_reasons = escalate_reasons,
-        #     review_url         = os.environ.get("REVIEW_URL", "http://localhost:3000/review")
-        # )
-        request_id      = state.get("request_id", "")
-        base_review_url = os.environ.get("REVIEW_URL", "http://localhost:3000/review")
-        review_url      = f"{base_review_url}?id={request_id}" if request_id else base_review_url
-
-        slack_result = notify_reviewer(
-            bug_summary        = f"{bug_title}: {description[:150]}",
-            severity           = severity.get("severity", "Unknown"),
-            escalation_reasons = escalate_reasons,
-            review_url         = review_url
-        )
-        log.info(f"[Escalation] Slack: {slack_result.get('status')}")
- 
-        # Tool 4: Create Jira ticket
-        jira_result = create_jira_ticket(
-            summary     = f"[BugAnalyzer Escalation] {bug_title or description[:100]}",
-            # What a reviewer needs goes first: create_jira_ticket cuts the text at 2,000
-            # characters, so a long bug description or stack trace must not push it out.
-            description = (
-                (f"Priority: {jira_priority} (assessed by BugAnalyzer; reporter set {priority})\n"
-                 f"Why: {severity.get('reasoning') or 'n/a'}\n"
-                 if priority_source == "assessed" else
-                 f"Priority: {jira_priority} (as set by the reporter; no assessment available)\n")
-                + f"Escalation Reasons: {', '.join(escalate_reasons)}\n"
-                f"AI Confidence Score: {confidence:.2f}\n"
-                f"Severity Assessment: {severity.get('severity', 'Unknown')}\n\n"
-                f"Bug Description:\n{description}\n\n"
-                f"Stack Trace:\n{state.get('stack_trace', 'Not provided')}"
-            ),
-            priority   = jira_priority,
-            issue_type = "Bug"
-        )
-        log.info(f"[Escalation] Jira: {jira_result.get('status')} — {jira_result.get('ticket_key', '')} "
-                 f"(priority {jira_priority}, {priority_source})")
+        slack_result, jira_result, report = dispatch_escalation(state, escalate_reasons, severity, confidence)
  
     log.info(f"[Escalation] Done — escalate={should_escalate}, reasons={escalate_reasons}")
  
@@ -899,6 +946,8 @@ def escalation_agent(state: dict) -> dict:
             "slack_notified"  : slack_result.get("status") == "sent",
             "jira_ticket_key" : jira_result.get("ticket_key"),
             "jira_ticket_url" : jira_result.get("url"),
+            "report_number"   : report.get("number", 1),
+            "repeat_of"       : report.get("original_ticket_key") if report.get("repeat") else None,
         },
         "agent_status": {
             **state.get("agent_status", {}),
