@@ -2014,6 +2014,48 @@ class LoginRequest(BaseModel):
 # Background worker — runs LangGraph pipeline in thread pool
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _replay_cached_stream(job_id: str, result: dict) -> None:
+    """
+    A cached analysis costs no LLM calls, but the visitor should still see the answer being written,
+    exactly like a first-time analysis. Replays the stored stages and the finished draft over the
+    job's event stream, paced to take STREAM_REPLAY_SECS (default 4 s; 0 turns the effect off).
+    Purely cosmetic: any problem here is logged and the result is delivered as usual.
+    """
+    try:
+        total = float(os.getenv("STREAM_REPLAY_SECS", "4"))
+    except ValueError:
+        total = 4.0
+    if total <= 0:
+        return
+    try:
+        cls = result.get("classification") or {}
+        sev = result.get("severity_assessment") or {}
+        pause = min(0.3, total / 10)
+        for agent, detail in (("classifier", f"{cls.get('category')} · {cls.get('component')}"),
+                              ("severity",   sev.get("severity")),
+                              ("retriever",  None)):
+            jobs.emit(job_id, "stage", {"agent": agent, "status": "running"})
+            time.sleep(pause)
+            done = {"agent": agent, "status": "done"}
+            if detail:
+                done["detail"] = detail
+            jobs.emit(job_id, "stage", done)
+        jobs.emit(job_id, "stage", {"agent": "draft_response", "status": "running"})
+        jobs.emit(job_id, "draft_reset", {})
+        text = result.get("draft_response") or ""
+        if text:
+            steps = max(1, int(total / 0.03))                  # about one chunk every 30 ms
+            size  = max(1, -(-len(text) // steps))
+            gap   = total / max(1, -(-len(text) // size))
+            for i in range(0, len(text), size):
+                jobs.emit(job_id, "token", {"text": text[i:i + size]})
+                time.sleep(gap)
+        jobs.emit(job_id, "stage", {"agent": "draft_response", "status": "done"})
+        jobs.emit(job_id, "stage", {"agent": "escalation", "status": "running"})
+    except Exception:
+        logger.warning("[Cache] Stream replay failed (non-fatal)", exc_info=True)
+
+
 def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) -> None:
     """
     Blocking function executed in ThreadPoolExecutor.
@@ -2039,6 +2081,7 @@ def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) ->
             jobs.emit(job_id, "status", {"message": "Showing the earlier analysis of this exact bug…"})
             result = cached
             result["request_id"] = job_id      # never point this visitor at someone else's analysis id
+            _replay_cached_stream(job_id, result)   # same live look as a first-time analysis, no LLM calls
 
             # This visitor's report is still escalated (Slack + Jira, labelled as a repeat of the first
             # one); only the LLM work is skipped. Same reasons as the original analysis.
@@ -2063,6 +2106,7 @@ def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) ->
                     }
                 except Exception:
                     logger.warning("[Cache] Escalation notification failed (non-fatal)", exc_info=True)
+            jobs.emit(job_id, "stage", {"agent": "escalation", "status": "done"})
         else:
             jobs.emit(job_id, "status", {"message": "Classifying bug…"})
 
@@ -2244,7 +2288,7 @@ async def analyze(
                 if _active_pipelines >= MAX_CONCURRENT_PIPELINES:
                     raise HTTPException(
                         status_code=429,
-                        detail=f"Server busy — too many analyses running. Please wait a moment and retry.",
+                        detail="Server busy: too many analyses running. Please wait a moment and retry.",
                     )
 
         # Claim this bug for our job, unless an identical request claimed it a moment ago
@@ -2676,7 +2720,7 @@ def _run_revision(analysis_id: str, jira_key: Optional[str]) -> None:
         except Exception:
             logger.warning("[Review] Could not mark the revision as failed", exc_info=True)
         _jira_sync(jira_key,
-                   "(!) *The AI could not produce a revised answer.* No further AI action; the reviewer will follow up directly.",
+                   "(!) *A revised answer could not be produced.* No further revision will be attempted; the reviewer will follow up directly.",
                    ["needs-human-followup"], JIRA_TRANSITION_HANDOFF)
 
 
@@ -2687,21 +2731,21 @@ def _after_review(info: dict, note: str, reviewer: Optional[str]) -> None:
     rnd  = (info.get("revision") or 0) + 1          # which round of the answer was just judged
     if info["status"] == "approved":
         _jira_sync(key,
-                   f"(/) *AI answer approved by {who}* (round {rnd}).\n"
+                   f"(/) *Answer approved by {who}* (round {rnd}).\n"
                    f"*Reviewer's note:* {note or 'none'}\n\n"
                    f"The reporter has been told this answer is approved; implementation can proceed.",
                    ["ai-answer-approved"], JIRA_TRANSITION_APPROVED)
         return
     if info.get("next_step") == "retry":
         _jira_sync(key,
-                   f"(x) *AI answer rejected by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
-                   f"The AI is drafting a revised answer from this feedback; it will be posted here when it is ready for review.",
+                   f"(x) *Answer not approved by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
+                   f"A revised answer has been requested; it will be posted here when it is ready for review.",
                    ["ai-answer-rejected"])
         _run_revision(info["id"], key)
     else:
         _jira_sync(key,
-                   f"(x) *AI answer rejected by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
-                   f"No further AI action. The reviewer will follow up directly.",
+                   f"(x) *Answer not approved by {who}* (round {rnd}).\n*Reason:* {note}\n\n"
+                   f"No revision will be made. The reviewer will follow up directly.",
                    ["ai-answer-rejected", "needs-human-followup"], JIRA_TRANSITION_HANDOFF)
 
 
@@ -2743,7 +2787,7 @@ async def update_review_item(
         "next_step": info["next_step"],
         "revision": info["revision"],
         "downgraded": downgraded,
-        "message": ("The revision limit was reached, so the AI will not retry. This item is now yours to follow up."
+        "message": ("The revision limit was reached, so no further revision will be made. This item is now yours to follow up."
                     if downgraded else ""),
     }
 

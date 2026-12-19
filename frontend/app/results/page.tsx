@@ -1783,12 +1783,12 @@ function ReviewStatusPill({ status, revision }: { status: string | null; revisio
   )
   if (status === "revising") return (
     <span className="shrink-0 text-xs bg-blue-900/40 border border-blue-700 text-blue-300 px-3 py-1.5 rounded-lg animate-pulse">
-      ↻ Reviewer sent it back — AI is rewriting
+      ↻ Changes requested, revision in progress
     </span>
   )
   if (status === "rejected") return (
     <span className="shrink-0 text-xs bg-red-900/40 border border-red-700 text-red-400 px-3 py-1.5 rounded-lg">
-      ✗ Not approved — reviewer will follow up
+      ✗ Not approved. A reviewer will follow up
     </span>
   )
   return (
@@ -2007,8 +2007,8 @@ export default function Results() {
             const detail = typeof data.detail === "string" ? data.detail : ""
             // slowapi returns raw "5 per 1 minute" — turn that into readable text
             setError(/^\d+ per \d+/.test(detail)
-              ? "Too many requests — please wait a minute and try again."
-              : (detail || "Server is busy — please wait a moment and retry."))
+              ? "Too many requests. Please wait a minute and try again."
+              : (detail || "Server is busy. Please wait a moment and retry."))
           } else {
             setError(typeof data.detail === "string"
               ? data.detail
@@ -2116,7 +2116,7 @@ export default function Results() {
       // (resuming via Last-Event-ID). CLOSED means the server refused, e.g. job expired.
       if (!finished && es.readyState === EventSource.CLOSED) {
         sessionStorage.removeItem("job_id")
-        setError("This analysis is no longer available — it may have expired. Please go back and run it again.")
+        setError("This analysis is no longer available. It may have expired. Please go back and run it again.")
         setLoading(false)
       }
     })
@@ -2309,7 +2309,7 @@ export default function Results() {
             )}
             {reviewStatus === "revising" && (
               <p className="mt-3 text-xs text-blue-300/80">
-                The AI is rewriting the answer using this feedback. The answer below is the version that was not approved;
+                A revised answer is being prepared using this feedback. The answer below is the version that was not approved;
                 this page updates by itself when the new one is ready.
               </p>
             )}
@@ -2343,7 +2343,7 @@ export default function Results() {
             onClick={() => setShowTickets(!showTickets)}
             className="w-full flex items-center justify-between px-5 py-4 text-sm font-medium text-gray-300 hover:text-white hover:bg-gray-800/50 transition-colors"
           >
-            <span>📋 Supporting evidence — {tickets.length} similar resolved tickets</span>
+            <span>📋 Supporting evidence: {tickets.length} similar resolved tickets</span>
             <span className="text-gray-600 text-xs">{showTickets ? "▲ hide" : "▼ show"}</span>
           </button>
 

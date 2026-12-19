@@ -318,7 +318,7 @@ const MIN_REJECT_NOTE = 10   // keep in step with MIN_REJECT_NOTE in app.py
 // }
 
 const REASON_LABELS: Record<string, string> = {
-  high_severity_immediate   : "High severity — immediate action required",
+  high_severity_immediate   : "High severity, immediate action required",
   security_issue            : "Security vulnerability detected",
   security_keywords_detected: "Security keywords in description",
   low_confidence            : "Low model confidence",
@@ -376,8 +376,8 @@ function History({ events }: { events: ReviewEvent[] }) {
   const label = (a: string) =>
     a === "approved" ? "Approved" :
     a === "rejected" ? "Rejected" :
-    a === "revised"  ? "AI wrote a revised answer" :
-    a === "revision_failed" ? "AI could not revise the answer" : a
+    a === "revised"  ? "Revised answer ready for review" :
+    a === "revision_failed" ? "Revision could not be completed" : a
   const tone = (a: string) =>
     a === "approved" ? "text-green-400" : a === "rejected" ? "text-red-400" :
     a === "revision_failed" ? "text-orange-400" : "text-blue-300"
@@ -390,7 +390,7 @@ function History({ events }: { events: ReviewEvent[] }) {
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
               <span className="text-gray-500">Round {e.round + 1}</span>
               <span className={`font-medium ${tone(e.action)}`}>{label(e.action)}</span>
-              {e.actor && <span className="text-gray-600">by {e.actor}</span>}
+              {e.actor && e.actor !== "AI" && <span className="text-gray-600">by {e.actor}</span>}
               <span className="text-gray-600">{new Date(e.created_at).toLocaleString()}</span>
             </div>
             {e.note && <p className="text-gray-300 mt-1 whitespace-pre-wrap">{e.note}</p>}
@@ -546,14 +546,14 @@ export default function ReviewQueue() {
         <div className="mb-8">
           <h1 className="text-2xl font-bold mb-2">Human Review Queue</h1>
           <p className="text-gray-400 text-sm">
-            Bugs flagged for human review by the Escalation Agent. Approve the AI&apos;s solution, or reject it with a
-            reason. You can then request a revision from the AI using your note, or handle the bug manually.
+            Bugs flagged for human review by the Escalation Agent. Approve the proposed solution, or reject it with a
+            reason. You can then request a revised answer based on your note, or handle the bug manually.
           </p>
         </div>
 
         {mode === "demo" && (
           <div className="mb-6 bg-blue-900/20 border border-blue-800/50 rounded-xl px-5 py-3 text-xs text-blue-300">
-            Read-only demo view — security reports are hidden and AI drafts are not shown.
+            Read-only demo view: security reports are hidden and AI drafts are not shown.
           </div>
         )}
 
@@ -682,12 +682,12 @@ export default function ReviewQueue() {
                                 <button
                                   disabled={submitting || (item.revision ?? 0) >= maxRevisions}
                                   onClick={() => handleDecision(item.id, "rejected", "retry")}
-                                  title={(item.revision ?? 0) >= maxRevisions ? "The maximum number of AI revisions has been reached for this bug" : ""}
+                                  title={(item.revision ?? 0) >= maxRevisions ? "The maximum number of revisions has been reached for this bug" : ""}
                                   className="flex-1 bg-gray-800 hover:bg-red-900/40 disabled:opacity-40 disabled:hover:bg-gray-800 border border-gray-700 hover:border-red-700 text-gray-300 hover:text-red-400 font-medium py-2.5 rounded-lg text-sm transition-colors"
                                 >
                                   <span className="block">✗ Reject &amp; revise with my note</span>
                                   <span className="block text-xs font-normal opacity-70 mt-0.5">
-                                    AI rewrites the solution using your note · round {(item.revision ?? 0) + 1} of {maxRevisions + 1}
+                                    Revised answer prepared from your note · round {(item.revision ?? 0) + 1} of {maxRevisions + 1}
                                   </span>
                                 </button>
                                 <button
@@ -697,13 +697,13 @@ export default function ReviewQueue() {
                                 >
                                   <span className="block">✗ Reject &amp; handle manually</span>
                                   <span className="block text-xs font-normal opacity-70 mt-0.5">
-                                    Note required · no AI action · ticket flagged for you
+                                    Note required · no revision · ticket flagged for follow-up
                                   </span>
                                 </button>
                               </div>
                               {(item.revision ?? 0) >= maxRevisions && (
                                 <p className="mt-3 text-xs text-gray-500">
-                                  The AI has used all its revisions for this bug, so it can only be handled manually now.
+                                  The revision limit for this bug has been reached, so it can only be handled manually now.
                                 </p>
                               )}
                             </>
@@ -788,7 +788,7 @@ export default function ReviewQueue() {
                                 <span>Reviewed: <span className="text-gray-300">{new Date(item.reviewed_at).toLocaleString()}</span></span>
                               )}
                               {(item.revision ?? 0) > 0 && (
-                                <span>Rewrites so far: <span className="text-gray-300">{item.revision}</span></span>
+                                <span>Revisions so far: <span className="text-gray-300">{item.revision}</span></span>
                               )}
                             </div>
 
@@ -796,12 +796,12 @@ export default function ReviewQueue() {
 
                             {item.revising && (
                               <p className="text-sm text-blue-300 bg-blue-900/20 border border-blue-800/50 rounded-lg px-4 py-3">
-                                A revision is in progress: the AI is rewriting the solution using your note. It will return to <span className="font-medium">Pending review</span> when it is ready.
+                                A revision is in progress: a revised answer is being prepared from your note. It will return to <span className="font-medium">Pending review</span> when it is ready.
                               </p>
                             )}
                             {item.status === "rejected" && !item.revising && item.next_step === "handoff" && (
                               <p className="text-sm text-orange-300 bg-orange-900/20 border border-orange-800/50 rounded-lg px-4 py-3">
-                                Marked for manual follow-up. There is no further AI action; the reporter has been told a reviewer will follow up directly, and the Jira ticket is flagged.
+                                Marked for manual follow-up. No revision will be made; the reporter has been told a reviewer will follow up directly, and the Jira ticket is flagged.
                               </p>
                             )}
 
