@@ -1740,35 +1740,59 @@ async def lifespan(app: FastAPI):
     # _collection = _weaviate.collections.get("JiraIssues")
     # app.state.weaviate_client = _weaviate
     logger.info(f"Connecting to Weaviate at {WEAVIATE_URL} …")
-    _weaviate = None
-    _collection = None
-    try:
-        # _weaviate = weaviate.connect_to_weaviate_cloud(
-        #     cluster_url=WEAVIATE_URL,
-        #     auth_credentials=weaviate.auth.AuthApiKey(WEAVIATE_KEY),
-        # )
-        _weaviate = weaviate.connect_to_weaviate_cloud(
-            cluster_url=WEAVIATE_URL,
-            auth_credentials=weaviate.auth.AuthApiKey(WEAVIATE_KEY),
-            skip_init_checks=True,  # Railway blocks gRPC port used for health check
-        )
-        _collection = _weaviate.collections.get("JiraIssues")
-        app.state.weaviate_client = _weaviate
+    # The Weaviate cloud cluster can be asleep or briefly unavailable when this server starts. A failed
+    # first connection must not mean "no search results until the next restart", so it is retried
+    # on later queries (at most every 30 seconds).
+    _wv = {"client": None, "collection": None, "next_try": 0.0}
+    _wv_lock = threading.Lock()
+    app.state.weaviate_client = None
+
+    def _connect_weaviate() -> bool:
+        try:
+            client = weaviate.connect_to_weaviate_cloud(
+                cluster_url=WEAVIATE_URL,
+                auth_credentials=weaviate.auth.AuthApiKey(WEAVIATE_KEY),
+                skip_init_checks=True,  # Railway blocks gRPC port used for health check
+            )
+            collection = client.collections.get("JiraIssues")
+        except Exception as _wv_err:
+            logger.warning(f"Weaviate unavailable (non-fatal): {_wv_err} — will retry on later searches")
+            return False
+        _wv["client"], _wv["collection"] = client, collection
+        app.state.weaviate_client = client
         logger.info("Weaviate connected ✓")
-    except Exception as _wv_err:
-        logger.warning(f"Weaviate unavailable (non-fatal): {_wv_err} — RAG will return empty results")
-        app.state.weaviate_client = None
+        return True
+
+    _connect_weaviate()
 
     def query_weaviate(query_text: str, n_results: int = 15, min_similarity: float = 0.4) -> list[dict]:
-        if _collection is None:
-            return []
+        if _wv["collection"] is None:
+            with _wv_lock:
+                if _wv["collection"] is None and time.time() >= _wv["next_try"]:
+                    if not _connect_weaviate():
+                        _wv["next_try"] = time.time() + 30
+            if _wv["collection"] is None:
+                return []
+        _collection = _wv["collection"]
         vec = _model.encode(["search_query: " + query_text], convert_to_numpy=True)[0].tolist()
-        results = _collection.query.near_vector(
-            near_vector=vec,
-            limit=n_results,
-            return_properties=["jira_id", "key", "summary", "priority", "resolution", "discussion"],
-            return_metadata=wvc.query.MetadataQuery(distance=True),
-        )
+        try:
+            results = _collection.query.near_vector(
+                near_vector=vec,
+                limit=n_results,
+                return_properties=["jira_id", "key", "summary", "priority", "resolution", "discussion"],
+                return_metadata=wvc.query.MetadataQuery(distance=True),
+            )
+        except Exception:
+            # The connection went bad: drop it so the next search reconnects, and let this one fail visibly
+            with _wv_lock:
+                if _wv["collection"] is _collection:
+                    _wv["collection"] = None
+                    _wv["next_try"] = 0.0
+                    try:
+                        _wv["client"].close()
+                    except Exception:
+                        pass
+            raise
         issues = []
         for obj in results.objects:
             sim = 1 / (1 + obj.metadata.distance)
@@ -1882,6 +1906,8 @@ def _looks_healthy(result: dict, body: "AnalyzeRequest") -> bool:
     try:
         if len(str(result.get("draft_response") or "").strip()) < 50:
             return False
+        if not result.get("retrieved_issues"):
+            return False        # search found nothing (or was down): don't hand this to later visitors
         sev = result.get("severity_assessment") or {}
         if not sev.get("recommended_priority") or "Unable to assess" in str(sev.get("reasoning", "")):
             return False
