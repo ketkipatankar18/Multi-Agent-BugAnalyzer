@@ -278,6 +278,7 @@ def create_job(job_id: str) -> RedisJob:
     pipe.hset(_meta_key(job_id), mapping={
         "status"    : "queued",
         "created_at": str(time.time()),
+        "last_event_at": str(time.time()),
     })
     pipe.expire(_meta_key(job_id), JOB_TTL_SECS)
     # push the initial queued event into the list atomically
@@ -357,6 +358,25 @@ def job_status(job_id: str) -> str | None:
     return None if job is None else job.status
 
 
+STALE_JOB_SECS = int(os.environ.get("STALE_JOB_SECS", "120"))
+
+
+def is_stale(job_id: str) -> bool:
+    """
+    A queued or running job that has produced nothing for STALE_JOB_SECS. A live analysis emits something every
+    few seconds, so silence this long means its worker is gone (the service was restarted or redeployed while
+    it was running). Finished jobs are never stale.
+    """
+    try:
+        status, last, created = _r().hmget(_meta_key(job_id), "status", "last_event_at", "created_at")
+        if status not in ("queued", "running"):
+            return False
+        t = float(last or created or 0)
+        return t > 0 and (time.time() - t) > STALE_JOB_SECS
+    except Exception:
+        return False
+
+
 def emit(job_id: str, event: str, data: dict | None = None) -> None:
     """
     Append one SSE event to the job's Redis list.
@@ -369,7 +389,10 @@ def emit(job_id: str, event: str, data: dict | None = None) -> None:
     r = _r()
     if not r.exists(_meta_key(job_id)):
         return
-    r.rpush(_events_key(job_id), json.dumps({"event": event, "data": data or {}}))
+    pipe = r.pipeline()
+    pipe.rpush(_events_key(job_id), json.dumps({"event": event, "data": data or {}}))
+    pipe.hset(_meta_key(job_id), "last_event_at", str(time.time()))   # proof the worker is alive
+    pipe.execute()
 
 
 def events_since(job: RedisJob, index: int) -> list[dict]:

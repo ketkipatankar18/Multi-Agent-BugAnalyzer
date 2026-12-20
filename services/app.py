@@ -1636,6 +1636,11 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # ── Config ────────────────────────────────────────────────────────────────────
 MAX_ANALYSES_PER_DAY = int(os.getenv("MAX_ANALYSES_PER_DAY", "300"))
+
+FAILED_MESSAGE      = ("The analysis could not be completed. This can happen while the service is being updated. "
+                      "Please wait a minute and try again.")
+INTERRUPTED_MESSAGE = ("The analysis was interrupted, most likely because the service was being updated. "
+                      "Please go back and submit it again.")
 MAX_CHAT_TURNS = int(os.getenv("MAX_CHAT_TURNS", "10"))
 JOB_WORKERS = int(os.getenv("JOB_WORKERS", "8"))
 MAX_CONCURRENT_PIPELINES = int(os.getenv("MAX_CONCURRENT_PIPELINES", "5"))
@@ -1949,7 +1954,7 @@ def _find_reusable(fp: str) -> Optional[str]:
     """Job id of an identical analysis that is running or finished, else None. Read-only."""
     try:
         existing = jobs.fingerprint_job(fp)
-        if existing and jobs.job_status(existing) in _REUSABLE_STATUSES:
+        if existing and jobs.job_status(existing) in _REUSABLE_STATUSES and not jobs.is_stale(existing):
             return existing
     except Exception:
         logger.warning("[Dedupe] Lookup failed — running a fresh analysis", exc_info=True)
@@ -1971,9 +1976,9 @@ async def _claim_or_reuse(fp: str, job_id: str) -> Optional[str]:
                 continue
             for _ in range(8):              # the winner may still be creating its job: give it a moment
                 status = jobs.job_status(existing)
-                if status in _REUSABLE_STATUSES:
+                if status in _REUSABLE_STATUSES and not jobs.is_stale(existing):
                     return existing
-                if status == "failed":
+                if status == "failed" or jobs.is_stale(existing):   # a dead job (its worker is gone) is never reused
                     break
                 await asyncio.sleep(0.15)
             jobs.release_fingerprint(fp, existing)   # failed or vanished: free the key and claim it
@@ -2236,7 +2241,7 @@ def _run_pipeline(job_id: str, req: AnalyzeRequest, client_ip: Optional[str]) ->
 
     except Exception as exc:
         logger.exception("Pipeline failed for job %s", job_id)
-        jobs.emit(job_id, "error", {"message": str(exc)})
+        jobs.emit(job_id, "error", {"detail": FAILED_MESSAGE})
         job = jobs.RedisJob(job_id)
         job.status = "failed"
     finally:
@@ -2357,6 +2362,7 @@ async def stream_job(
     async def event_generator():
         index = 0
         terminal_seen = False
+        ticks = 0
 
         while not terminal_seen:
             if await request.is_disconnected():
@@ -2373,6 +2379,13 @@ async def stream_job(
 
             if not terminal_seen:
                 job = jobs.RedisJob(job_id)
+                ticks += 1
+                if ticks % 50 == 0 and jobs.is_stale(job_id):      # look about every 5 s, not on every poll
+                    # its worker died (restart or deploy): tell the viewer and free the bug for a new attempt
+                    jobs.emit(job_id, "error", {"detail": INTERRUPTED_MESSAGE})
+                    jobs.RedisJob(job_id).status = "failed"
+                    continue
+
                 if job.status in ("done", "failed", "unknown"):
                     if not batch:
                         yield f'event: error\ndata: {{"message":"Job state lost"}}\n\n'

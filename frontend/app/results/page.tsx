@@ -1536,10 +1536,11 @@ function stripConfidence(text: string): string {
   return text.split("CONFIDENCE:")[0].trimEnd()
 }
 
-function LivePipeline({ stages, queued, streamText }: {
+function LivePipeline({ stages, queued, streamText, connLost }: {
   stages    : Record<string, StageState>
   queued    : boolean
   streamText: string
+  connLost  : boolean
 }) {
   const [elapsed, setElapsed] = useState(0)
 
@@ -1560,6 +1561,9 @@ function LivePipeline({ stages, queued, streamText }: {
             {queued && !anyStarted ? "Waiting for a free worker…" : "Running 5-agent analysis"}
           </p>
           <p className="text-sm text-gray-500">{elapsed}s elapsed · each step updates live as it finishes</p>
+          {connLost && (
+            <p className="text-xs text-amber-400 mt-3 max-w-sm mx-auto">Connection lost. The service may be restarting for an update, which usually takes about a minute. Trying to reconnect…</p>
+          )}
         </div>
 
         <div className="max-w-sm mx-auto space-y-3">
@@ -1943,6 +1947,7 @@ export default function Results() {
   const [requestId, setRequestId]           = useState("")
   const [stored, setStored]                 = useState<{ title: string; priority: string } | null>(null)   // header values when rebuilt from the database
   const [reconnecting, setReconnecting]     = useState(false)   // the server could not be reached; trying again by itself
+  const [connLost, setConnLost]             = useState(false)   // the live connection dropped while the analysis was running
   const [reviewStatus, setReviewStatus]     = useState<string | null>(null)
   const [reviewNote, setReviewNote]         = useState("")
   const [reviewRevision, setReviewRevision]  = useState(0)   // 0 = the AI's first answer; 1+ = rewritten after a reviewer's feedback
@@ -2037,6 +2042,8 @@ export default function Results() {
             setError(/^\d+ per \d+/.test(detail)
               ? "Too many requests. Please wait a minute and try again."
               : (detail || "Server is busy. Please wait a moment and retry."))
+          } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+            setError("The service is being updated or restarted, which usually takes about a minute. Please wait a moment and try again.")
           } else if (res.status === 422) {
             setError(describeInputProblem(data.detail))     // the form's own rules: say what is wrong
           } else {
@@ -2051,7 +2058,7 @@ export default function Results() {
         window.history.replaceState({}, "", `/results?job=${data.job_id}`)
         setJobId(data.job_id)
       } catch {
-        setError("Could not reach the server. Please check your connection and try again in a moment.")
+        setError("Could not reach the service. It may be restarting for an update, which usually takes about a minute. Please try again shortly. If it keeps happening, check your connection.")
         setLoading(false)
       }
     }
@@ -2073,6 +2080,7 @@ export default function Results() {
     setStages(initialStages())
     setQueued(false)
     setStreamText("")
+    setConnLost(false)
 
     let finished = false
 
@@ -2146,6 +2154,7 @@ export default function Results() {
     }
 
     const es = new EventSource(`${API_URL}/jobs/${jobId}/stream`, { withCredentials: true })
+    es.onopen = () => setConnLost(false)
 
     es.addEventListener("queued", () => setQueued(true))
 
@@ -2164,6 +2173,7 @@ export default function Results() {
 
     es.addEventListener("result", (e) => {
       finished = true
+      setConnLost(false)
       es.close()
       const data  = JSON.parse((e as MessageEvent).data)
       const reply = data.final_response ?? ""
@@ -2196,7 +2206,7 @@ export default function Results() {
         if (lost) { es.close(); recover(); return }
         finished = true
         es.close()
-        let detail = "Analysis failed. Please go back and try again."
+        let detail = "The analysis could not be completed. This can happen while the service is being updated. Please wait a minute and try again."
         try { detail = JSON.parse(payload).detail ?? detail } catch {}
         sessionStorage.removeItem("job_id")
         setError(detail)
@@ -2205,6 +2215,7 @@ export default function Results() {
       }
       // Connection dropped: while CONNECTING, the browser retries automatically
       // (resuming via Last-Event-ID). CLOSED means the server refused, e.g. job expired.
+      if (!finished && es.readyState === EventSource.CONNECTING) setConnLost(true)   // the browser keeps retrying by itself
       if (!finished && es.readyState === EventSource.CLOSED) {
         es.close()
         recover()
@@ -2347,7 +2358,7 @@ export default function Results() {
     </div>
   )
 
-  if (loading) return <LivePipeline stages={stages} queued={queued} streamText={streamText} />
+  if (loading) return <LivePipeline stages={stages} queued={queued} streamText={streamText} connLost={connLost} />
 
   const bugTitle = stored?.title || (sessionStorage.getItem("bug_title") ?? "")
   const priority = stored?.priority || (sessionStorage.getItem("priority") ?? "—")
