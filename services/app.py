@@ -1764,6 +1764,9 @@ async def lifespan(app: FastAPI):
     # on later queries (at most every 30 seconds).
     _wv = {"client": None, "collection": None, "next_try": 0.0}
     _wv_lock = threading.Lock()
+    # The embedding model is one shared object. Two analyses reaching the Retriever in the same moment must not
+    # use it at the same time (that made one of two simultaneous analyses fail). Only this ~1 s step is serialised.
+    _encode_lock = threading.Lock()
     app.state.weaviate_client = None
 
     def _connect_weaviate() -> bool:
@@ -1793,7 +1796,8 @@ async def lifespan(app: FastAPI):
             if _wv["collection"] is None:
                 return []
         _collection = _wv["collection"]
-        vec = _model.encode(["search_query: " + query_text], convert_to_numpy=True)[0].tolist()
+        with _encode_lock:
+            vec = _model.encode(["search_query: " + query_text], convert_to_numpy=True)[0].tolist()
         try:
             results = _collection.query.near_vector(
                 near_vector=vec,
