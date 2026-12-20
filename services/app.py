@@ -1854,7 +1854,19 @@ app = FastAPI(
 )
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+async def _too_many_requests(request: Request, exc: RateLimitExceeded):
+    """
+    The pages read the reason from {"detail": ...}. slowapi's own reply puts it in another field, so a visitor who
+    hit a limit was told "Server is busy" instead of "Too many requests".
+    """
+    return JSONResponse(
+        {"detail": "Too many requests. Please wait a minute and try again."},
+        status_code=429,
+        headers={"Retry-After": "60"},
+    )
+
+
+app.add_exception_handler(RateLimitExceeded, _too_many_requests)
 
 app.add_middleware(
     CORSMiddleware,
