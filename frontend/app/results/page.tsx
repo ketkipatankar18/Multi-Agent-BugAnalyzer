@@ -2136,6 +2136,7 @@ export default function Results() {
     let cancelled = false
     let retryTimer: ReturnType<typeof setTimeout> | undefined
     let attempts = 0
+    let sawLive = false   // this page watched the analysis run (as opposed to opening an old link)
     const recover = async () => {
       const r = await loadSaved()
       if (cancelled || r === "found") return
@@ -2148,18 +2149,21 @@ export default function Results() {
       setReconnecting(false)
       sessionStorage.removeItem("job_id")
       setError(r === "missing"
-        ? "This analysis is no longer available. It may have expired. Please go back and run it again."
-        : "Could not reach the server right now. Your analysis is saved. Please reload this page in a moment.")
+        ? (sawLive
+            ? "The analysis was interrupted, most likely because the service was being updated. Please go back and submit it again."
+            : "This analysis is no longer available. It may have expired. Please go back and run it again.")
+        : "Could not reach the server right now. Please reload this page in a moment. If the analysis finished, it will appear.")
       setLoading(false)
     }
 
     const es = new EventSource(`${API_URL}/jobs/${jobId}/stream`, { withCredentials: true })
     es.onopen = () => setConnLost(false)
 
-    es.addEventListener("queued", () => setQueued(true))
+    es.addEventListener("queued", () => { sawLive = true; setQueued(true) })
 
     es.addEventListener("stage", (e) => {
       const d = JSON.parse((e as MessageEvent).data)
+      sawLive = true
       setQueued(false)
       setStages(prev => ({ ...prev, [d.agent]: { status: d.status, secs: d.secs, detail: d.detail } }))
     })
@@ -2354,7 +2358,7 @@ export default function Results() {
   if (reconnecting) return (
     <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center gap-3 px-6">
       <p className="text-gray-300 text-center text-sm animate-pulse">Reconnecting to the server…</p>
-      <p className="text-gray-500 text-center text-xs max-w-sm">Your analysis is saved. This page will show it as soon as the server is back.</p>
+      <p className="text-gray-500 text-center text-xs max-w-sm">If your analysis finished, this page will show it as soon as the server is back.</p>
     </div>
   )
 
