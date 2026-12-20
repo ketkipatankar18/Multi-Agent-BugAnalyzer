@@ -2161,6 +2161,11 @@ export default function Results() {
     es.addEventListener("error", (e) => {
       const payload = (e as MessageEvent).data
       if (payload) {
+        // The server sends this when the temporary live copy of the job is gone (an old tab, a reload much later).
+        // That is not a failed analysis: show the saved one instead.
+        let lost = false
+        try { lost = JSON.parse(payload).message === "Job state lost" } catch {}
+        if (lost) { es.close(); recover(); return }
         finished = true
         es.close()
         let detail = "Analysis failed. Please go back and try again."
