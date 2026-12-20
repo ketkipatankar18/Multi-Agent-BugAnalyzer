@@ -1053,6 +1053,52 @@ def get_analysis(analysis_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def get_analysis_result(analysis_id: str) -> dict | None:
+    """
+    The stored finished analysis, shaped like the live 'result' event, for the results page to
+    rebuild itself from when the temporary live copy has expired. Deliberately omits the bug
+    description, stack trace, client IP and Jira details.
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, bug_title, user_priority, category, component, confidence,
+                       draft_response, escalated, escalation_reasons, evidence,
+                       severity_assessment, response_time_secs, revision
+                FROM   analyses
+                WHERE  id = %s
+                """,
+                (analysis_id,),
+            )
+            row = cur.fetchone()
+    if row is None:
+        return None
+
+    def loads(x, default):
+        try:
+            v = json.loads(x) if isinstance(x, (str, bytes)) else x
+            return v if v is not None else default
+        except Exception:
+            return default
+
+    return {
+        "request_id"         : row["id"],
+        "analysis_id"        : row["id"],
+        "bug_title"          : row["bug_title"] or "",
+        "user_priority"      : row["user_priority"] or "",
+        "final_response"     : row["draft_response"] or "",
+        "classification"     : {"category": row["category"], "component": row["component"]},
+        "severity_assessment": loads(row["severity_assessment"], {}),
+        "confidence_score"   : row["confidence"] or 0.0,
+        "escalated"          : bool(row["escalated"]),
+        "escalation_reasons" : loads(row["escalation_reasons"], []),
+        "retrieved_issues"   : loads(row["evidence"], []),
+        "response_time_secs" : row["response_time_secs"],
+        "revision"           : row["revision"] or 0,
+    }
+
+
 # ---------------------------------------------------------------------------
 # review_queue
 # ---------------------------------------------------------------------------

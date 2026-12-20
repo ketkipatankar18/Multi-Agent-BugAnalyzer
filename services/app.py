@@ -2363,6 +2363,22 @@ async def stream_job(
     )
 
 
+@app.get("/analyses/{analysis_id}/result", tags=["analysis"])
+@limiter.limit(CHAT_RATE)
+async def get_analysis_result(request: Request, analysis_id: str):
+    """
+    The finished analysis as stored in the database. The results page uses this to show an
+    analysis again after its short-lived live copy has expired (reload, new tab, another device).
+    """
+    if not re.fullmatch(r"[0-9a-fA-F-]{32,40}", analysis_id or ""):
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    loop = asyncio.get_running_loop()
+    row = await loop.run_in_executor(_executor, db.get_analysis_result, analysis_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return row
+
+
 @app.get("/analyses/{analysis_id}", tags=["analysis"])
 async def get_analysis(analysis_id: str):
     row = db.get_analysis_status(analysis_id)

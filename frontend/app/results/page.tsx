@@ -1915,6 +1915,8 @@ export default function Results() {
   const [confidence, setConfidence]         = useState(0)
   const [responseTime, setResponseTime]     = useState<number | null>(null)
   const [requestId, setRequestId]           = useState("")
+  const [stored, setStored]                 = useState<{ title: string; priority: string } | null>(null)   // header values when rebuilt from the database
+  const [reconnecting, setReconnecting]     = useState(false)   // the server could not be reached; trying again by itself
   const [reviewStatus, setReviewStatus]     = useState<string | null>(null)
   const [reviewNote, setReviewNote]         = useState("")
   const [reviewRevision, setReviewRevision]  = useState(0)   // 0 = the AI's first answer; 1+ = rewritten after a reviewer's feedback
@@ -2059,6 +2061,62 @@ export default function Results() {
       }
     }
 
+    // The live copy of an analysis is only kept for a while. When it is gone (a reload much later, a new tab,
+    // another device) rebuild the page from the saved analysis instead of showing an error.
+    const loadSaved = async (): Promise<"found" | "missing" | "unavailable"> => {
+      try {
+        const res = await fetch(`${API_URL}/analyses/${jobId}/result`)
+        if (res.status === 404) return "missing"
+        if (!res.ok) return "unavailable"          // e.g. the server is restarting
+        const data = await res.json()
+        const reply = data.final_response ?? ""
+        if (!reply) return "missing"
+        finished = true
+        setSolution(reply)
+        setSections(parseSections(reply))
+        setTickets(data.retrieved_issues ?? [])
+        setClassification(data.classification ?? null)
+        setSeverity(data.severity_assessment ?? null)
+        setEscalated(data.escalated ?? false)
+        setEscReasons(data.escalation_reasons ?? [])
+        setConfidence(data.confidence_score ?? 0)
+        setResponseTime(data.response_time_secs ?? null)
+        setRequestId(data.request_id ?? jobId)
+        setStored({ title: data.bug_title ?? "", priority: data.user_priority ?? "" })
+        if (data.escalated) {
+          setReviewStatus("checking")
+          loadReviewStatus(data.request_id ?? jobId)
+        }
+        setReconnecting(false)
+        setLoading(false)
+        return "found"
+      } catch {
+        return "unavailable"
+      }
+    }
+
+    // When the live stream fails: show the saved analysis. If the server itself cannot be reached (a restart,
+    // a brief outage) keep trying for a minute instead of declaring the analysis lost.
+    let cancelled = false
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let attempts = 0
+    const recover = async () => {
+      const r = await loadSaved()
+      if (cancelled || r === "found") return
+      if (r === "unavailable" && attempts < 12) {
+        attempts++
+        setReconnecting(true)
+        retryTimer = setTimeout(recover, 5000)
+        return
+      }
+      setReconnecting(false)
+      sessionStorage.removeItem("job_id")
+      setError(r === "missing"
+        ? "This analysis is no longer available. It may have expired. Please go back and run it again."
+        : "Could not reach the server right now. Your analysis is saved. Please reload this page in a moment.")
+      setLoading(false)
+    }
+
     const es = new EventSource(`${API_URL}/jobs/${jobId}/stream`, { withCredentials: true })
 
     es.addEventListener("queued", () => setQueued(true))
@@ -2115,13 +2173,12 @@ export default function Results() {
       // Connection dropped: while CONNECTING, the browser retries automatically
       // (resuming via Last-Event-ID). CLOSED means the server refused, e.g. job expired.
       if (!finished && es.readyState === EventSource.CLOSED) {
-        sessionStorage.removeItem("job_id")
-        setError("This analysis is no longer available. It may have expired. Please go back and run it again.")
-        setLoading(false)
+        es.close()
+        recover()
       }
     })
 
-    return () => es.close()
+    return () => { cancelled = true; if (retryTimer) clearTimeout(retryTimer); es.close() }
   }, [jobId])
 
   // ── 3. Poll review status while an escalated analysis is pending ──────────
@@ -2250,10 +2307,17 @@ export default function Results() {
     </div>
   )
 
+  if (reconnecting) return (
+    <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center gap-3 px-6">
+      <p className="text-gray-300 text-center text-sm animate-pulse">Reconnecting to the server…</p>
+      <p className="text-gray-500 text-center text-xs max-w-sm">Your analysis is saved. This page will show it as soon as the server is back.</p>
+    </div>
+  )
+
   if (loading) return <LivePipeline stages={stages} queued={queued} streamText={streamText} />
 
-  const bugTitle = sessionStorage.getItem("bug_title") ?? ""
-  const priority = sessionStorage.getItem("priority") ?? "—"
+  const bugTitle = stored?.title || (sessionStorage.getItem("bug_title") ?? "")
+  const priority = stored?.priority || (sessionStorage.getItem("priority") ?? "—")
 
   return (
     <KnownKeys.Provider value={knownKeys}>
