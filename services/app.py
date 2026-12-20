@@ -1664,7 +1664,21 @@ _REUSABLE_STATUSES = ("queued", "running", "done")
 _executor = ThreadPoolExecutor(max_workers=JOB_WORKERS, thread_name_prefix="bg-worker")
 
 # ── Rate limiter ──────────────────────────────────────────────────────────────
-limiter = Limiter(key_func=get_remote_address)
+def _rate_key(request: Request) -> str:
+    """
+    Who a rate limit counts against. Behind Railway every request reaches the app from one of Railway's own
+    internal addresses (it changes from request to request), so the connecting address would put every visitor
+    in a different bucket and the limits would never trigger. Railway's edge writes the visitor's real address
+    into X-Real-IP (and replaces any copy a caller sends), so that is used when it is present and well formed.
+    Without it (local development) the connecting address is used.
+    """
+    ip = (request.headers.get("x-real-ip") or "").strip()
+    if 0 < len(ip) <= 45 and re.fullmatch(r"[0-9A-Fa-f:.]+", ip):
+        return ip
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=_rate_key)
 
 # ANALYZE_RATE = os.getenv("ANALYZE_RATE_LIMIT", "5/minute")
 ANALYZE_RATE = os.getenv("ANALYZE_RATE_LIMIT", "3/minute")
