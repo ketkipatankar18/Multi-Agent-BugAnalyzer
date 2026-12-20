@@ -1902,6 +1902,32 @@ function getClientId(): string {
   }
 }
 
+// A readable version of the server's input check (HTTP 422), instead of a generic "could not reach the server"
+function describeInputProblem(detail: unknown): string {
+  const out: string[] = []
+  if (Array.isArray(detail)) {
+    for (const d of detail as Array<{ type?: string; loc?: unknown[]; ctx?: { max_length?: number; min_length?: number } }>) {
+      const field = String((d.loc ?? [])[(d.loc ?? []).length - 1] ?? "")
+      const tooLong  = d.type === "string_too_long"
+      const tooShort = d.type === "string_too_short"
+      if (field === "bug_title")
+        out.push(tooLong ? `The title is too long (${d.ctx?.max_length ?? 200} characters at most). Please shorten it.`
+               : tooShort ? `The title needs at least ${d.ctx?.min_length ?? 3} characters.`
+               : "Please check the title.")
+      else if (field === "issue_description")
+        out.push(tooLong ? `The description is too long (${d.ctx?.max_length ?? 8000} characters at most).`
+               : tooShort ? `The description needs at least ${d.ctx?.min_length ?? 10} characters.`
+               : "Please check the description.")
+      else if (field === "stack_trace")
+        out.push(tooLong ? `The stack trace is too long (${d.ctx?.max_length ?? 16000} characters at most).` : "Please check the stack trace.")
+      else if (field === "user_priority")
+        out.push("Please choose a priority.")
+    }
+  }
+  const unique = Array.from(new Set(out))
+  return (unique.length ? unique.join(" ") : "Please check the title and description, then try again.") + " Go back to edit them."
+}
+
 export default function Results() {
   // Final result
   const [solution, setSolution]             = useState("")
@@ -2011,10 +2037,12 @@ export default function Results() {
             setError(/^\d+ per \d+/.test(detail)
               ? "Too many requests. Please wait a minute and try again."
               : (detail || "Server is busy. Please wait a moment and retry."))
+          } else if (res.status === 422) {
+            setError(describeInputProblem(data.detail))     // the form's own rules: say what is wrong
           } else {
             setError(typeof data.detail === "string"
               ? data.detail
-              : "Could not reach the backend. Make sure the API is running on port 8000.")
+              : "Something went wrong on our side. Please try again in a moment.")
           }
           setLoading(false)
           return
@@ -2023,7 +2051,7 @@ export default function Results() {
         window.history.replaceState({}, "", `/results?job=${data.job_id}`)
         setJobId(data.job_id)
       } catch {
-        setError("Could not reach the backend. Make sure the API is running on port 8000.")
+        setError("Could not reach the server. Please check your connection and try again in a moment.")
         setLoading(false)
       }
     }
