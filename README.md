@@ -6,7 +6,9 @@ A 5-agent LangGraph pipeline that analyzes software bugs against 100k resolved A
 
 ## Demo
 
-![BugAnalyzer demo](assets/buganalyzer.gif)
+<a href="assets/buganalyzer.gif">
+  <img src="assets/buganalyzer.gif" alt="BugAnalyzer demo" width="100%">
+</a>
 
 *A bug is analyzed live by five agents, a severe one is escalated to Slack and Jira, and a reviewer rejects the draft with a note and approves the rewrite.*
 
