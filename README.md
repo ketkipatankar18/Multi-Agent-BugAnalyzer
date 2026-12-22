@@ -6,6 +6,10 @@ A 5-agent LangGraph pipeline that analyzes software bugs against 100k resolved A
 
 ## Demo
 
+![BugAnalyzer demo](assets/buganalyzer.gif)
+
+*A bug is analyzed live by five agents, a severe one is escalated to Slack and Jira, and a reviewer rejects the draft with a note and approves the rewrite.*
+
 > **Live demo:** https://buganalyzer.vercel.app/
 >
 > Try the built-in examples on the home page, or paste your own bug. Each analysis streams live as the five agents finish.
@@ -40,7 +44,7 @@ Agent 4: Draft Response (Claude Sonnet, streamed token by token)
     ├── MCP tool: search_full_dataset (on demand, PostgreSQL full-text search)
     └── Generates the analysis + confidence score
     ↓
-Agent 5: Escalation (Rules + Groq Llama 3.3-70B)
+Agent 5: Escalation (Rules + Groq Qwen)
     ├── Rule triggers: security, low confidence, no match
     ├── Groq sentiment check for borderline cases
     ├── MCP tool: notify_reviewer → Slack
@@ -61,10 +65,10 @@ Response to user  OR  Human review queue
 - **Claude Sonnet with MCP tool access** — an agentic loop lets Claude fetch a specific ticket's discussion or keyword-search the full ticket set before writing the analysis
 - **Independent priority assessment** — priority is judged from the bug itself, not from similar tickets, and shown next to the priority the reporter set
 - **Confidence-calibrated escalation** — low confidence, security keywords, and urgent sentiment all trigger escalation
-- **Groq Llama 3.3-70B sentiment check** — borderline cases (0.5–0.65 confidence) go through a fast sentiment classifier
+- **Groq (Qwen) sentiment check** — borderline cases (0.5–0.65 confidence) go through a fast sentiment classifier
 - **Slack notifications** — escalation alerts sent to the reviewer channel with a link to the review queue
 - **Atlassian Jira integration** — escalated bugs create real tickets using the assessed priority, with the reasoning at the top of the description
-- **Human-in-the-loop review queue** — admins approve or reject the AI analysis with a reviewer note, which the submitter sees on their results page
+- **Human-in-the-loop review queue** — admins approve or reject the AI analysis with a reviewer note, which the submitter sees on their results page; a rejection with a note triggers a rewrite (up to two revisions)
 - **Live pipeline view** — progress and the draft response stream to the browser over Server-Sent Events; a page refresh reconnects and replays the stream
 - **Follow-up chat** — multi-turn conversation grounded in the original analysis, stored server-side so it survives a reload
 - **Answer feedback with retry** — 👍/👎 on each follow-up answer; a 👎 with a reason triggers one second attempt
@@ -72,8 +76,19 @@ Response to user  OR  Human review queue
 - **Circuit breakers** — Slack and Jira outages degrade gracefully, and the analysis always completes
 - **TTL cache** — repeated ticket lookups are served from memory
 - **Auth & roles** — JWT cookie login with admin and viewer roles; the Review Queue link is shown to admins only
-- **Rate limiting and daily cap** — per-endpoint limits and a configurable daily analysis cap to protect a public demo
+- **Rate limiting and capacity limits** — per-endpoint limits, a cap on concurrent pipelines, and a configurable daily analysis cap to protect a public demo
 - **PostgreSQL persistence** — analyses, chat history, review decisions, and the searchable ticket table
+
+---
+
+## Reliability
+
+- **Concurrency control:** a lock around the shared embedding model, so simultaneous analyses don't collide
+- **Idempotent reviews:** the first decision on a review item wins and a second one is rejected, so Jira gets one update
+- **Duplicate protection:** the same visitor submitting the same bug reuses the existing run instead of starting another
+- **Result caching:** identical bug reports are served from a 24-hour Redis cache with no LLM calls
+- **Stale-run detection:** a run killed by a restart is detected and reported instead of hanging
+- **Bounded retries:** timeouts, exponential backoff with jitter and an attempt limit for AI and API calls
 
 ---
 
@@ -103,8 +118,8 @@ Multi_Agent_BugAnalyzer/
 │   ├── auth.py                  # JWT auth, login, session management
 │   ├── db.py                    # PostgreSQL — analyses, chat, reviews
 │   ├── jobs.py                  # Redis job queue + SSE streaming
-│   ├── mcp_tools.py             # MCP tools: Slack, Jira, ticket lookup + search
-│   ├── resilience.py            # Circuit breaker pattern
+│   ├── mcp_tools.py             # MCP tools: Slack, Jira, ticket lookup + search, circuit breakers
+│   ├── resilience.py            # Retry policy: exponential backoff with jitter, attempt limit
 │   ├── audit_log.py             # Structured JSONL audit logging
 │   ├── logger.py                # Logging config
 │   ├── seed_admin.py            # Creates default admin user on first run
@@ -129,7 +144,8 @@ Multi_Agent_BugAnalyzer/
 │   └── create_embeddings_weaviate.ipynb   # Kaggle T4 GPU embedding pipeline
 │
 ├── assets/
-│   └── Block_Diagram.png       # Architecture diagram used in this README
+│   ├── Block_Diagram.png       # Architecture diagram used in this README
+│   └── buganalyzer.gif         # Demo walkthrough used in this README
 │
 ├── requirements.txt
 ├── .env.example                # Environment variable template
@@ -149,14 +165,14 @@ Multi_Agent_BugAnalyzer/
 | Vector Store | Weaviate Cloud |
 | Embedding Model | nomic-embed-text-v1.5 (8192-token context, 768 dims) |
 | Reranking | Cohere Rerank v3 (rerank-english-v3.0) |
-| Agent LLMs | Gemini Flash (Classifier + Severity), Claude Sonnet (Draft Response + chat), Groq Llama 3.3-70B (Escalation) |
+| Agent LLMs | Gemini Flash (Classifier + Severity), Claude Sonnet (Draft Response + chat), Groq Qwen (Escalation) |
 | MCP Tools | Anthropic tool_use API — get_ticket_details, search_full_dataset, notify_reviewer, create_jira_ticket |
 | Streaming | Server-Sent Events (SSE) via Redis job queue |
 | Auth | JWT, bcrypt, role-based access control |
 | Database | PostgreSQL (analyses, chat, reviews, ticket full-text search), Redis (job queue + SSE) |
 | Notifications | Slack Incoming Webhooks |
 | Issue Tracking | Atlassian Jira REST API v2 |
-| Resilience | Circuit breaker pattern, TTL cache |
+| Resilience | Circuit breakers, bounded retries with backoff and jitter, Redis result cache, TTL cache |
 | Audit Logging | JSONL append-only structured logs |
 | Hosting | Railway (API, PostgreSQL, Redis), Vercel (frontend) |
 
@@ -178,11 +194,11 @@ Claude Sonnet receives the top 15 tickets and the full bug context. Before writi
 
 ### 4. Escalation
 
-Rule-based checks run first — no LLM needed for clear cases. For borderline confidence scores (0.5–0.65), Groq Llama 3.3-70B performs a single-word urgency classification. When escalation fires, `notify_reviewer` posts a structured Slack message with severity, reasons, and a link to the review queue. `create_jira_ticket` creates a real ticket in the configured Atlassian project, with the assessed priority and its reasoning at the top of the description.
+Rule-based checks run first — no LLM needed for clear cases. For borderline confidence scores (0.5–0.65), a Groq-hosted Qwen model performs a single-word urgency classification. When escalation fires, `notify_reviewer` posts a structured Slack message with severity, reasons, and a link to the review queue. `create_jira_ticket` creates a real ticket in the configured Atlassian project, with the assessed priority and its reasoning at the top of the description.
 
 ### 5. Human Review
 
-Escalated bugs appear in the `/review` queue for admins. Reviewers read the AI draft, add a note, and approve or reject. The decision and note are stored and shown on the submitter's results page.
+Escalated bugs appear in the `/review` queue for admins. Reviewers read the AI draft, add a note, and approve or reject. A rejection with a note triggers a rewrite from that feedback, up to two revisions. The decision and note are stored and shown on the submitter's results page.
 
 ---
 
@@ -257,7 +273,7 @@ python seed_admin.py    # first run only — creates default admin user
 uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Startup loads the embedding model and connects to Weaviate. Takes ~30 seconds on first run.
+Startup loads the embedding model and connects to Weaviate. The first run can take a minute or more while the model loads.
 
 Default admin credentials are set via `ADMIN_USERNAME` and `ADMIN_PASSWORD` in your `.env`.
 
@@ -313,7 +329,7 @@ Rate limits (per client, configurable by environment variable): analyze 3/min, c
 ## Key Design Decisions
 
 **Why 5 agents instead of one LLM call?**
-Each agent has a distinct job and the best model for that job. Gemini Flash is fast and cheap for classification. Cohere is purpose-built for reranking. Claude Sonnet produces the highest-quality structured analysis. Groq Llama gives sub-second sentiment classification. One LLM call can't specialize.
+Each agent has a distinct job and the best model for that job. Gemini Flash is fast and cheap for classification. Cohere is purpose-built for reranking. Claude Sonnet produces the highest-quality structured analysis. Groq's Qwen model gives fast sentiment classification. One LLM call can't specialize.
 
 **Why nomic-embed-text-v1.5 over all-MiniLM or BGE-base?**
 Token distribution analysis on the actual dataset showed 22% of tickets exceed 512 tokens. BGE-base and MiniLM silently truncate those tickets during indexing, degrading retrieval quality. nomic's 8192-token context handles the full dataset at 0% truncation.
